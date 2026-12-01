@@ -608,7 +608,8 @@ or a Mac, so the page gives the prompt instead.
   the last problem each token met is kept in memory and shown on
   `/photos` with each phone's photo count and last arrival.
 - **Never a replacement, never a deletion.** Uploads use base `absent`,
-  so a photo that reuses a name is kept as a conflict sibling rather than
+  so a photo that reuses a name is kept beside it, dated in its name (a
+photo sent twice with different bytes becomes a conflict sibling), rather than
   becoming a version of another photo, which retention could later thin
   away. Nothing compares the phone with the drive, so photos deleted from
   the phone after a backup (the usual way to free space) are never

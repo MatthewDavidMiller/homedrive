@@ -25,7 +25,7 @@
 | M12 | macOS client | dropped | 2026-11-01 | No Mac to build or test on; see the Decision log |
 | M13 | Retire the previous file service | done | 2026-11-08 | Done in `ansible_playbooks` (a one-shot retirement playbook and an inventory helper, run 2026-11-08): the previous service, its database and cache, and the document manager are gone from VM1; the user deleted their data and old backup archives after the drill passed |
 | M14 | Client GUI | done, user sign-off pending | 2026-11-03 | Wizard, folder picker, status page, a History page, removing folders, signing out, start at sign-in, and a tray icon; `crates/hd-client/tests/gui.rs` passes on Linux and Windows |
-| M15 | Photo backup from an iPhone (Shortcut) | in progress, user test on an iPhone pending | 2026-11-27 | Released in 0.1.17. A Shortcut that Siri builds from a prompt on `/photos`, with an add-only photo token pasted in afterwards, asking about every photo by name and time; `crates/hd-server/tests/photos.rs`; see the 2026-11-26 and 2026-11-27 entries in the Decision log |
+| M15 | Photo backup from an iPhone (Shortcut) | in progress, user test on an iPhone pending | 2026-11-27 | Released in 0.1.18. A Shortcut that Siri builds from a prompt on `/photos`, with an add-only photo token pasted in afterwards, asking about every photo by name and time; `crates/hd-server/tests/photos.rs`; see the 2026-11-26 and 2026-11-27 entries in the Decision log |
 
 ## Context
 
@@ -1291,6 +1291,16 @@ Newest last. Each entry says what was decided, why, and when.
     the body URL-encoded, so 415 again). Setting Request Body to File with
     the Repeat Item uploaded a photo (200). The prompt now says not to use
     Form or JSON, and the 415 reports the Content-Type it received.
+  - **Fourth real test, 2026-12-01: names.** Uploads had no extensions
+    (the Shortcuts app's Name has none, and a File body carries no file
+    name), and many photos shared a name: edited photos are all called
+    `RenderedImage`, and iPhones reuse `IMG_` numbers, so each clash made
+    a `(conflict ...)` copy. The server now adds the extension from the
+    body's Content-Type (HEIC, JPG, PNG, MOV and others) when the name has
+    none, and names a photo whose name is taken by one taken at another
+    time `RenderedImage (2026-11-20 140000).JPG`, in UTC. The same photo
+    sent twice is still "unchanged". Photos already stored without
+    extensions stay as they are.
   - **The upload is a form** (the `file` field carries the photo's name),
     and its time becomes the file's time.
   - **Problems are shown on `/photos`,** with each phone's count and last

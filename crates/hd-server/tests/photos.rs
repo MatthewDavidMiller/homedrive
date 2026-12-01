@@ -299,15 +299,20 @@ fn photos_are_added_once_and_never_replace_one_another() {
     // beside the first, and counts as backed up from then on.
     let other = b"a different photo, same name".to_vec();
     assert!(!phone.have("IMG_0001", T2));
-    assert_eq!(phone.back_up("IMG_0001.HEIC", T2, &other), "copy");
+    assert_eq!(phone.back_up("IMG_0001.HEIC", T2, &other), "uploaded");
     assert!(phone.have("IMG_0001", T2));
     assert_eq!(download(s.addr, "Photos/iPhone/IMG_0001.HEIC").body, photo);
-    let copy = photos_in_drive(&s.app)
-        .into_iter()
-        .map(|(p, ..)| p)
-        .find(|p| p.starts_with("Photos/iPhone/IMG_0001 (conflict "))
-        .unwrap();
-    assert_eq!(download(s.addr, &copy).body, other);
+    // It is named for the time it was taken, not as a conflict.
+    let dated = "Photos/iPhone/IMG_0001 (2026-11-21 140000).HEIC";
+    assert_eq!(download(s.addr, dated).body, other);
+    // Sent again after a cut-off run: still one copy.
+    let r = phone.upload(Some("IMG_0001.HEIC"), T2, &other);
+    assert!(r.text().starts_with("unchanged "), "{}", r.text());
+    // The edited photos all share one name.
+    assert_eq!(phone.back_up("RenderedImage", T1, b"edit 1"), "uploaded");
+    assert_eq!(phone.back_up("RenderedImage", T2, b"edit 2"), "uploaded");
+    assert!(phone.have("RenderedImage", T1) && phone.have("RenderedImage", T2));
+    assert!(!photos_in_drive(&s.app).iter().any(|(p, ..)| p.contains("(conflict ")));
 
     // The time the photo was taken is the file's time.
     let mtime = s.app.store.read(|st| {
@@ -342,7 +347,7 @@ fn photos_are_added_once_and_never_replace_one_another() {
     assert_eq!(sha(&download(s.addr, "Photos/iPhone/IMG_0004.MOV").body), sha(&video));
     // The page counts what each phone sent.
     let page = web.get("/photos").text();
-    assert!(page.contains("<td>iPhone</td><td>4</td>"), "{page}");
+    assert!(page.contains("<td>iPhone</td><td>6</td>"), "{page}");
     assert!(page.contains("<td>iPad</td><td>1</td>"), "{page}");
 }
 
@@ -604,6 +609,28 @@ fn mistakes_are_explained_and_shown_on_the_page() {
     assert!(
         photos_in_drive(&s.app).iter().any(|(p, _, n)| p.ends_with("IMG_0042.HEIC") && *n == 1)
     );
+    // The Shortcuts app's Name has no extension; the body's type gives one.
+    for (name, kind, want) in [
+        ("IMG_0043", "image/heic", "IMG_0043.HEIC"),
+        ("IMG_0044", "video/quicktime", "IMG_0044.MOV"),
+        ("59139756841__24A381B6", "image/jpeg", "59139756841__24A381B6.JPG"),
+        ("IMG_0045", "application/octet-stream", "IMG_0045"),
+    ] {
+        let r = request(
+            s.addr,
+            "POST",
+            "/api/v1/photos/upload",
+            &[
+                ("Authorization", &auth),
+                ("X-Name", name),
+                ("X-Created", T1),
+                ("Content-Type", kind),
+            ],
+            name.as_bytes(),
+        );
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert!(r.text().ends_with(&format!(" Photos/iPhone/{want}")), "{}", r.text());
+    }
     let r = request(
         s.addr,
         "POST",
@@ -636,7 +663,7 @@ fn mistakes_are_explained_and_shown_on_the_page() {
     assert_eq!(phone.back_up("IMG_0001.HEIC", T1, b"photo"), "uploaded");
     let page = web.get("/photos").text();
     assert!(!page.contains("is not a date"), "{page}");
-    assert!(page.contains("<td>iPhone</td><td>3</td>"), "{page}");
+    assert!(page.contains("<td>iPhone</td><td>7</td>"), "{page}");
 }
 
 /// The usual way to use it: back up, then delete the photos from the
@@ -671,7 +698,7 @@ fn photos_deleted_from_the_phone_stay_in_the_drive() {
     ];
     let got: Vec<String> =
         later.iter().map(|(name, at, data)| phone.back_up(name, at, data)).collect();
-    assert_eq!(got, ["have", "uploaded", "copy"]);
+    assert_eq!(got, ["have", "uploaded", "uploaded"]);
 
     // What was there before is there as it was, with no new version.
     let after = photos_in_drive(&s.app);
