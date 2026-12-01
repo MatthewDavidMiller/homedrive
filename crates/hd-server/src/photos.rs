@@ -155,7 +155,8 @@ with the time included
            - X-Name: the Repeat Item's Name
            - X-Created: the Repeat Item's Date Created, formatted as ISO 8601 \
 with the time included
-         - Request Body: File, with the Repeat Item as the file
+         - Request Body: File, with the Repeat Item as the file. Do not use \
+Form or JSON: the photo itself is the body.
 
       End If.
 
@@ -474,11 +475,19 @@ impl App {
                 || content_type.starts_with("application/x-www-form-urlencoded")
                 || content_type.starts_with("multipart/"))
         {
+            let seen: String = req
+                .header("content-type")
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect();
             return Err((
                 415,
-                "the photo must be the request body itself: set Request Body to File, \
-                 with the Repeat Item as the file"
-                    .into(),
+                format!(
+                    "the photo must be a form with a File field named file, or the request \
+                     body itself (Request Body: File); this request's Content-Type was {seen:?}"
+                ),
             ));
         }
         let max = self.config.max_file;
@@ -630,6 +639,7 @@ mod tests {
         assert!(!p.contains("hd1_"));
         assert!(p.contains("is not \"yes\""));
         assert!(p.contains("Request Body: File"));
+        assert!(p.contains("Do not use Form or JSON"));
         assert!(p.contains("Add no filters at all"));
     }
 }
