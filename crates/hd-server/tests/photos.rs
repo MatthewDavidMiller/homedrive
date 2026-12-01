@@ -575,7 +575,8 @@ fn mistakes_are_explained_and_shown_on_the_page() {
         b"{}",
     );
     assert_eq!(r.status, 415);
-    assert!(r.text().contains("set Request Body to File"), "{}", r.text());
+    assert!(r.text().contains("Request Body: File"), "{}", r.text());
+    assert!(r.text().contains("application/json"), "{}", r.text());
     // A raw body (Request Body: File) is the photo, named by X-Name.
     let r = request(
         s.addr,
