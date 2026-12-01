@@ -611,8 +611,11 @@ drive, when the last one arrived, and the last problem the Shortcut met,
 in plain words, for example a date that is not set to ISO 8601.
 
 It never deletes or replaces anything. A different photo with a name
-already in the folder (phones reuse names) is kept beside it as a
-"(conflict ...)" copy.
+already in the folder (phones reuse names, and the Shortcuts app calls
+every edited photo "RenderedImage") is kept beside it with the time it was
+taken in its name, in UTC: `RenderedImage (2026-11-20 140000).JPG`. A name
+with no extension gets one from the photo's type (HEIC, JPG, PNG, MOV and
+so on). Photos stored by an earlier version keep the names they have.
 
 **Freeing space on the phone.** Deleting photos from the phone after a
 backup changes nothing in the drive: the Shortcut only ever adds, and

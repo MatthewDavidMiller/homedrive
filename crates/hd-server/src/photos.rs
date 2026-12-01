@@ -97,11 +97,32 @@ fn stem(name: &str) -> &str {
 }
 
 /// Whether `file`, a name in the photo folder, is the photo named `name`:
-/// the same stem, or a copy the store kept beside another photo with that
-/// name (`IMG_0001 (conflict ...).HEIC`).
+/// the same stem, or one kept beside another photo that had the name, which
+/// is dated (`RenderedImage (2026-11-20 140000).JPG`) or, if the same
+/// photo came twice with different bytes, a conflict copy
+/// (`IMG_0001 (conflict ...).HEIC`).
 fn same_photo(file: &str, name: &str) -> bool {
     let (file, name) = (stem(file), stem(name));
-    file == name || file.strip_prefix(name).is_some_and(|rest| rest.starts_with(" (conflict "))
+    file == name
+        || file
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(" (conflict ") || is_dated(rest))
+}
+
+/// ` (2026-11-20 140000)`: the time a photo was taken, as the server adds it
+/// to a name another photo already had.
+fn is_dated(rest: &str) -> bool {
+    let b = rest.as_bytes();
+    b.len() == 20
+        && rest.starts_with(" (")
+        && rest.ends_with(')')
+        && b[2..6].iter().all(u8::is_ascii_digit)
+        && b[6] == b'-'
+        && b[9] == b'-'
+        && b[12] == b' '
+        && b[13..19].iter().all(u8::is_ascii_digit)
+        && b[7..9].iter().all(u8::is_ascii_digit)
+        && b[10..12].iter().all(u8::is_ascii_digit)
 }
 
 /// When the photo was taken, in whole seconds: RFC 3339 (the Shortcuts
@@ -510,7 +531,13 @@ impl App {
             if fallback.is_empty() {
                 return Err((400, "X-Name is missing: set it to the Repeat Item's Name".into()));
             }
-            let name = file_name(&fallback).map_err(|why| (400, why))?.to_owned();
+            let mut name = file_name(&fallback).map_err(|why| (400, why))?.to_owned();
+            // The Shortcuts app's Name has no extension, so the body's own
+            // type gives it one.
+            if let Some(ext) = extension_for(&content_type).filter(|_| !has_extension(&name)) {
+                name.push('.');
+                name.push_str(ext);
+            }
             return self.store_photo(user, folder, &name, req.body(), limit, max, &provenance);
         };
         let body = req.body();
@@ -547,7 +574,25 @@ impl App {
         max: u64,
         provenance: &Provenance,
     ) -> Result<Response<'static>, (u16, String)> {
-        let path = pathname::join(folder, name);
+        let mut path = pathname::join(folder, name);
+        // Another photo already has this name (phones reuse them, and the
+        // Shortcuts app calls every edited photo "RenderedImage"): put the
+        // time this one was taken in its name, so the two are told apart.
+        let taken = self.store.read(|st| {
+            st.user(user)
+                .and_then(|ns| ns.get(&path))
+                .and_then(|e| e.node.current().map(|v| v.mtime_ms))
+        });
+        if taken.is_some_and(|ms| ms.div_euclid(1000) != provenance.mtime_ms.div_euclid(1000)) {
+            let t = timefmt::rfc3339_millis(provenance.mtime_ms.div_euclid(1000), 0);
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => name.split_at(i),
+                _ => (name, ""),
+            };
+            let dated =
+                format!("{stem} ({} {}{}{}){ext}", &t[..10], &t[11..13], &t[14..16], &t[17..19]);
+            path = pathname::join(folder, &dated);
+        }
         let result = self.store.write_file(user, &path, Base::Absent, data, limit, provenance);
         let c = match result {
             Ok(c) => c,
@@ -574,6 +619,34 @@ impl App {
         };
         Ok(Response::text(200, &format!("{status} {}", c.path)))
     }
+}
+
+/// Whether `name` ends in a dot and one to five letters or digits.
+fn has_extension(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The extension a phone's photo or video type is kept under, as the phone
+/// writes it, for a lowercase `Content-Type`.
+fn extension_for(content_type: &str) -> Option<&'static str> {
+    let kind = content_type.split(';').next()?.trim();
+    Some(match kind {
+        "image/heic" | "image/heif" => "HEIC",
+        "image/jpeg" | "image/jpg" => "JPG",
+        "image/png" => "PNG",
+        "image/gif" => "GIF",
+        "image/tiff" => "TIFF",
+        "image/webp" => "WEBP",
+        "image/dng" | "image/x-adobe-dng" => "DNG",
+        "video/quicktime" => "MOV",
+        "video/mp4" => "MP4",
+        "video/x-m4v" => "M4V",
+        _ => return None,
+    })
 }
 
 /// The `X-Created` header, in seconds.
@@ -614,6 +687,17 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_an_extension_gets_its_types() {
+        assert!(has_extension("IMG_0001.HEIC"));
+        assert!(!has_extension("IMG_0001"));
+        assert!(!has_extension("59139756841__24A381B6-FFCC-4226-8A86-58881C9CA8B9"));
+        assert!(!has_extension(".hidden"));
+        assert_eq!(extension_for("image/heic"), Some("HEIC"));
+        assert_eq!(extension_for("video/quicktime; x=y"), Some("MOV"));
+        assert_eq!(extension_for("application/octet-stream"), None);
+    }
+
+    #[test]
     fn names_and_times() {
         assert!(same_photo("IMG_0001.HEIC", "IMG_0001"));
         assert!(same_photo("IMG_0001.HEIC", "IMG_0001.HEIC"));
@@ -621,6 +705,8 @@ mod tests {
         assert!(same_photo("IMG_0001 (conflict iPhone 1 2026-11-27 10.15.30).HEIC", "IMG_0001"));
         assert!(!same_photo("IMG_00011.HEIC", "IMG_0001"));
         assert!(!same_photo("IMG_0001 (restored).HEIC", "IMG_0001"));
+        assert!(same_photo("RenderedImage (2026-11-20 140000).JPG", "RenderedImage"));
+        assert!(!same_photo("RenderedImage (2026-11-20 14000).JPG", "RenderedImage"));
         let now = 1_800_000_000_000;
         assert_eq!(created_secs("2026-11-27T10:15:30-05:00", now), Some(1_795_792_530));
         assert_eq!(created_secs("2026-11-27T15:15:30Z", now), Some(1_795_792_530));
