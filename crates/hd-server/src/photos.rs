@@ -22,8 +22,9 @@
 //!   name taken at that second, and `no` otherwise. The Shortcut uploads on
 //!   any answer but `yes`, so a misconfigured Shortcut sends photos rather
 //!   than skipping them.
-//! - `POST /api/v1/photos/upload`, a form with the photo in a file field
-//!   named `file`, and `X-Created`, answers `uploaded`, `copy` (kept beside
+//! - `POST /api/v1/photos/upload`, with the photo as the request body
+//!   (Request Body: File) or in a form field named `file`, and `X-Name` and
+//!   `X-Created`, answers `uploaded`, `copy` (kept beside
 //!   a different photo with the same name; phones reuse names) or
 //!   `unchanged`.
 //!
@@ -115,14 +116,16 @@ fn created_secs(text: &str, now_ms: i64) -> Option<i64> {
     (secs > 0 && secs.saturating_mul(1000) <= now_ms.saturating_add(86_400_000)).then_some(secs)
 }
 
-/// The words standing in for the token in the Siri prompt. The token is
-/// pasted into the built Shortcut instead, so it never goes to Siri.
-pub const TOKEN_PLACEHOLDER: &str = "PASTE-TOKEN-HERE";
+/// The words standing in for the Authorization header's whole value in the
+/// Siri prompt. The page gives the real value (`Bearer` and the token) to
+/// paste over all of it once the Shortcut is built, so the token never goes
+/// to Siri, and there is no word to keep and no word to type.
+pub const AUTH_PLACEHOLDER: &str = "PASTE-AUTHORIZATION-HERE";
 
 /// The Siri prompt, with this server's addresses filled in and
-/// [`TOKEN_PLACEHOLDER`] where the token goes.
+/// [`AUTH_PLACEHOLDER`] where the Authorization value goes.
 pub fn siri_prompt(origin: &str) -> String {
-    let token = TOKEN_PLACEHOLDER;
+    let token = AUTH_PLACEHOLDER;
     format!(
         "Create a shortcut named \"Back up photos to homedrive\" that runs when the \
 iPhone is connected to power, without asking. It must do exactly this:
@@ -136,7 +139,7 @@ Limit off.
       - URL: {origin}/api/v1/photos/have
       - Method: GET
       - Headers:
-        - Authorization: Bearer {token}
+        - Authorization: {token}
         - X-Name: the Repeat Item's Name
         - X-Created: the Repeat Item's Date Created, formatted as ISO 8601 \
 with the time included
@@ -148,19 +151,18 @@ with the time included
          - URL: {origin}/api/v1/photos/upload
          - Method: POST
          - Headers:
-           - Authorization: Bearer {token}
+           - Authorization: {token}
            - X-Name: the Repeat Item's Name
            - X-Created: the Repeat Item's Date Created, formatted as ISO 8601 \
 with the time included
-         - Request Body: Form, with one field of type File, key \"file\", \
-value the Repeat Item
+         - Request Body: File, with the Repeat Item as the file
 
       End If.
 
    End Repeat.
 
 Do not add any other filters, actions or conditions. Keep the \
-Authorization headers exactly as written: the token is filled in later."
+Authorization headers exactly as written: their value is filled in later."
     )
 }
 
@@ -182,6 +184,37 @@ impl App {
     fn photo_ok(&self, device_id: u64) {
         let mut p = self.photo_problems.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         p.remove(&device_id);
+        // A token works, so whatever was refused before is behind us.
+        *self.photo_refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Notes a request to the photo addresses that carried no usable token,
+    /// and why, for `/photos`: a Shortcut shows nobody the answer, and with
+    /// no token there is no phone to blame it on.
+    pub(crate) fn note_photo_refused(&self, req: &Request<'_, '_>) {
+        let why = match req.header("authorization").map(str::trim) {
+            None | Some("") => "No Authorization header arrived: add a header named Authorization \
+                 to the Shortcut's action, with the line from the top of this page."
+                .to_owned(),
+            Some(v)
+                if v.eq_ignore_ascii_case("bearer")
+                    || v.to_ascii_lowercase().starts_with("bearer ") =>
+            {
+                "The token after Bearer was not recognized: it may have been copied wrongly, or \
+                 revoked on Devices. Make a new one and paste its line."
+                    .to_owned()
+            }
+            Some(v) if v.starts_with("hd1_") => {
+                "The token was not recognized: it may have been copied wrongly, or revoked on \
+                 Devices. Make a new one and paste its line."
+                    .to_owned()
+            }
+            Some(_) => "The Authorization header is not Bearer followed by the token: delete its \
+                 whole value and paste the line from the top of this page."
+                .to_owned(),
+        };
+        *self.photo_refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((timefmt::unix_ms(), why));
     }
 
     fn phone_statuses(&self, user: &str) -> Vec<PhoneStatus> {
@@ -239,12 +272,13 @@ impl App {
         if let Some((name, token)) = made {
             let _ = writeln!(
                 b,
-                "<section class=\"card\"><h2>Token for {}</h2><p>Keep this page open: \
-                 you paste this token into the Shortcut in step 3, and it is not shown again. \
+                "<section class=\"card\"><h2>Authorization value for {}</h2><p>Keep this page \
+                 open: you paste this line into the Shortcut in step 3, and it is not shown \
+                 again. It is the word <code>Bearer</code>, a space, and the phone's token. \
                  Copy it when you get there: tap the box, then <strong>Select All</strong> \
                  and <strong>Copy</strong>.</p>\
-                 <input type=\"text\" class=\"setup-token\" readonly value=\"{}\" \
-                 aria-label=\"The token\"></section>",
+                 <input type=\"text\" class=\"setup-token\" readonly value=\"Bearer {}\" \
+                 aria-label=\"The Authorization value\"></section>",
                 esc(name),
                 esc(token)
             );
@@ -285,25 +319,39 @@ impl App {
         let _ = writeln!(
             b,
             "<section class=\"card\"><h2>3. Put the token in the Shortcut</h2>\
-             <p>The Shortcut has two <em>Get Contents of URL</em> actions, and each has an \
-             <em>Authorization</em> header that reads <code>Bearer {TOKEN_PLACEHOLDER}</code>. \
-             In both:</p><ol class=\"steps\">\
+             <p>The Shortcut has two <em>Get Contents of URL</em> actions, and each has a \
+             header named <em>Authorization</em> whose value reads \
+             <code>{AUTH_PLACEHOLDER}</code>. In both:</p><ol class=\"steps\">\
              <li>Tap the arrow on the action to show its details, then open \
              <strong>Headers</strong>.</li>\
-             <li>Tap the <em>Authorization</em> value, and delete \
-             <code>{TOKEN_PLACEHOLDER}</code> only. Keep <code>Bearer</code> and the space \
-             after it.</li>\
-             <li>Paste the token from the top of this page after <code>Bearer </code>. The \
-             value now reads <code>Bearer hd1_</code> followed by the rest of the token.</li>\
-             </ol><p>The first action ends in <code>/photos/have</code>; the second, inside \
-             the <em>If</em>, ends in <code>/photos/upload</code>. Miss either and the \
-             Phones table below says the token was refused.</p></section>\n\
+             <li>Tap the value next to <em>Authorization</em> and delete <strong>all</strong> \
+             of it.</li>\
+             <li>Paste the line you copied from the top of this page. The value now reads \
+             <code>Bearer</code>, a space, and <code>hd1_</code> followed by the rest of the \
+             token. Type nothing else.</li>\
+             </ol><p>The Shortcut now holds this phone's token, so do not share the Shortcut \
+             (an iCloud link to it includes the token). If it is shared by mistake, revoke \
+             the token on <a href=\"/devices\">Devices</a> and make a new one.</p>\
+             <p>The first action ends in <code>/photos/have</code>; the second, inside \
+             the <em>If</em>, ends in <code>/photos/upload</code>. If one is missed, the \
+             notice below says a request came without a usable token.</p></section>\n\
              <section class=\"card\"><h2>4. Start the first backup</h2><p>Plug the phone in \
              and tap the play button once. The first run goes through every photo and can \
              take hours; after that, the Shortcut runs by itself whenever the phone is \
              charging and sends only new photos. Check the Phones table below to see it \
              working.</p></section>"
         );
+        let refused =
+            self.photo_refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some((at, why)) = refused {
+            let _ = writeln!(
+                b,
+                "<section class=\"card\"><h2>A request was refused</h2><p>{}: a request to the \
+                 photo addresses had no usable token. {}</p></section>",
+                when(at),
+                esc(&why)
+            );
+        }
         let phones = self.phone_statuses(&s.user);
         if !phones.is_empty() {
             b.push_str(
@@ -409,7 +457,7 @@ impl App {
         Ok(Response::text(200, if have { "yes" } else { "no" }))
     }
 
-    /// `POST /api/v1/photos/upload`: a form whose `file` field is the photo.
+    /// `POST /api/v1/photos/upload`: the photo, as the body or a form's `file` field.
     fn photos_upload(
         &self,
         req: &mut Request<'_, '_>,
@@ -419,14 +467,20 @@ impl App {
         let user = who.user.as_str();
         let created = created(req)?;
         let fallback = req.header("x-name").map_or("", str::trim).to_owned();
-        let Some(boundary) = req.header("content-type").and_then(multipart::boundary) else {
+        let content_type = req.header("content-type").unwrap_or("").to_ascii_lowercase();
+        let boundary = req.header("content-type").and_then(multipart::boundary);
+        if boundary.is_none()
+            && (content_type.starts_with("application/json")
+                || content_type.starts_with("application/x-www-form-urlencoded")
+                || content_type.starts_with("multipart/"))
+        {
             return Err((
                 415,
-                "the photo must be sent as a form: set Request Body to Form, with a File \
-                 field named file"
+                "the photo must be the request body itself: set Request Body to File, \
+                 with the Repeat Item as the file"
                     .into(),
             ));
-        };
+        }
         let max = self.config.max_file;
         if req.body().declared_len().is_some_and(|n| n > max) {
             return Err((413, "the photo is larger than the server accepts".into()));
@@ -442,6 +496,14 @@ impl App {
             executable: Some(false),
         };
         let limit = max.min(self.write_limit(user));
+        let Some(boundary) = boundary else {
+            // The photo is the whole body (Request Body: File).
+            if fallback.is_empty() {
+                return Err((400, "X-Name is missing: set it to the Repeat Item's Name".into()));
+            }
+            let name = file_name(&fallback).map_err(|why| (400, why))?.to_owned();
+            return self.store_photo(user, folder, &name, req.body(), limit, max, &provenance);
+        };
         let body = req.body();
         let mut parts = Multipart::new(body, &boundary);
         loop {
@@ -460,40 +522,48 @@ impl App {
             }
             let sent = part.filename.filter(|f| !f.trim().is_empty()).unwrap_or(fallback);
             let name = file_name(&sent).map_err(|why| (400, why))?.to_owned();
-            let path = pathname::join(folder, &name);
-            let result = self.store.write_file(
-                user,
-                &path,
-                Base::Absent,
-                &mut parts as &mut dyn std::io::Read,
-                limit,
-                &provenance,
-            );
-            let c = match result {
-                Ok(c) => c,
-                Err(e) if e.message().contains("larger than the size limit") && limit < max => {
-                    return Err((507, self.quota_message(user)));
-                }
-                Err(e) if e.message().contains("larger than the size limit") => {
-                    return Err((413, "the photo is larger than the server accepts".into()));
-                }
-                Err(e) => return Err((500, format!("{name} was not stored: {}", e.message()))),
-            };
-            let size = self.store.read(|st| {
-                st.user(user)
-                    .and_then(|ns| ns.get(&c.path))
-                    .and_then(|e| e.node.current().map(|v| v.size))
-            });
-            self.note_commit(user, size.unwrap_or(0));
-            let status = if c.unchanged {
-                "unchanged"
-            } else if c.conflict {
-                "copy"
-            } else {
-                "uploaded"
-            };
-            return Ok(Response::text(200, &format!("{status} {}", c.path)));
+            return self.store_photo(user, folder, &name, &mut parts, limit, max, &provenance);
         }
+    }
+
+    /// Stores one photo from `data` under `folder`, as a new file only.
+    #[allow(clippy::too_many_arguments)]
+    fn store_photo(
+        &self,
+        user: &str,
+        folder: &str,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        limit: u64,
+        max: u64,
+        provenance: &Provenance,
+    ) -> Result<Response<'static>, (u16, String)> {
+        let path = pathname::join(folder, name);
+        let result = self.store.write_file(user, &path, Base::Absent, data, limit, provenance);
+        let c = match result {
+            Ok(c) => c,
+            Err(e) if e.message().contains("larger than the size limit") && limit < max => {
+                return Err((507, self.quota_message(user)));
+            }
+            Err(e) if e.message().contains("larger than the size limit") => {
+                return Err((413, "the photo is larger than the server accepts".into()));
+            }
+            Err(e) => return Err((500, format!("{name} was not stored: {}", e.message()))),
+        };
+        let size = self.store.read(|st| {
+            st.user(user)
+                .and_then(|ns| ns.get(&c.path))
+                .and_then(|e| e.node.current().map(|v| v.size))
+        });
+        self.note_commit(user, size.unwrap_or(0));
+        let status = if c.unchanged {
+            "unchanged"
+        } else if c.conflict {
+            "copy"
+        } else {
+            "uploaded"
+        };
+        Ok(Response::text(200, &format!("{status} {}", c.path)))
     }
 }
 
@@ -556,9 +626,10 @@ mod tests {
         let p = siri_prompt("https://drive.example.lan");
         assert!(p.contains("URL: https://drive.example.lan/api/v1/photos/have"));
         assert!(p.contains("URL: https://drive.example.lan/api/v1/photos/upload"));
-        assert_eq!(p.matches("Authorization: Bearer PASTE-TOKEN-HERE").count(), 2);
+        assert_eq!(p.matches("Authorization: PASTE-AUTHORIZATION-HERE").count(), 2);
         assert!(!p.contains("hd1_"));
         assert!(p.contains("is not \"yes\""));
+        assert!(p.contains("Request Body: File"));
         assert!(p.contains("Add no filters at all"));
     }
 }

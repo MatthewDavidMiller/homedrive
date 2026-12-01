@@ -98,7 +98,8 @@ impl Browser {
         let r = self.make_token(name);
         assert_eq!(r.status, 200, "{}", r.text());
         let text = r.text();
-        let token = attr(&text, "class=\"setup-token\" readonly value");
+        let value = attr(&text, "class=\"setup-token\" readonly value");
+        let token = value.strip_prefix("Bearer ").unwrap_or_else(|| panic!("{value}")).to_owned();
         assert!(token.starts_with("hd1_"), "{token}");
         Phone { addr: self.addr, token }
     }
@@ -217,8 +218,9 @@ fn the_page_makes_a_photo_token_and_a_prompt_for_siri() {
     let prompt = &text[text.find("class=\"siri-prompt\"").unwrap()..];
     assert!(prompt.contains("URL: http://test/api/v1/photos/have"), "{prompt}");
     assert!(prompt.contains("URL: http://test/api/v1/photos/upload"), "{prompt}");
-    assert_eq!(prompt.matches("Authorization: Bearer PASTE-TOKEN-HERE").count(), 2, "{prompt}");
+    assert_eq!(prompt.matches("Authorization: PASTE-AUTHORIZATION-HERE").count(), 2, "{prompt}");
     assert!(text.contains("3. Put the token in the Shortcut"));
+    assert!(text.contains("do not share the Shortcut"));
     assert!(!text.contains("setup-token"), "no token yet");
     assert!(!text.contains("<script"));
     let policy = page.header("Content-Security-Policy").unwrap();
@@ -228,10 +230,13 @@ fn the_page_makes_a_photo_token_and_a_prompt_for_siri() {
     let made = web.make_token("iPhone");
     assert_eq!(made.status, 200);
     let text = made.text();
-    // The token, once, apart from the prompt, which still holds none.
-    let token = attr(&text, "class=\"setup-token\" readonly value");
-    assert!(token.starts_with("hd1_"), "{token}");
-    assert_eq!(text.matches(&token).count(), 1);
+    // The whole Authorization value, once (the word Bearer, a space and the
+    // token, so there is nothing to keep or type), apart from the prompt,
+    // which still holds none.
+    let value = attr(&text, "class=\"setup-token\" readonly value");
+    let token = value.strip_prefix("Bearer hd1_").unwrap_or_else(|| panic!("{value}"));
+    assert_eq!(text.matches(token).count(), 1);
+    let token = format!("hd1_{token}");
     let prompt = &text[text.find("class=\"siri-prompt\"").unwrap()..];
     assert!(!prompt[..prompt.find("</textarea>").unwrap()].contains("hd1_"));
     let devices = web.get("/devices").text();
@@ -426,6 +431,117 @@ fn a_photo_token_can_only_add_photos() {
     assert_eq!(ask(&auth).status, 401);
 }
 
+/// One response off a connection that stays open: (status, body).
+fn read_response(r: &mut impl std::io::BufRead) -> (u16, String) {
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 "), "no response: {line:?}");
+    let status = line[9..12].parse().unwrap();
+    let mut length = 0;
+    loop {
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = v.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    std::io::Read::read_exact(r, &mut body).unwrap();
+    (status, String::from_utf8(body).unwrap())
+}
+
+/// Traefik forwards a phone's request as a plain HTTP/1.1 request on a
+/// connection it keeps open: a GET has no Content-Length, and the forwarding
+/// headers pile up. Several in a row, a check, a check, an upload and a
+/// check, are all answered, none left waiting for the phone to time out.
+#[test]
+fn a_proxied_phone_is_answered_on_a_kept_alive_connection() {
+    use std::io::Write;
+    let s = common::start("photos-proxied");
+    let web = Browser::sign_in(s.addr);
+    let phone = web.phone("iPhone");
+    let conn = std::net::TcpStream::connect(s.addr).unwrap();
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let mut out = conn.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(conn);
+    let forwarded = "X-Forwarded-For: 192.168.1.50\r\nX-Forwarded-Host: drive.example.lan\r\n\
+                     X-Forwarded-Port: 443\r\nX-Forwarded-Proto: https\r\n\
+                     X-Forwarded-Server: abc123\r\nX-Real-Ip: 192.168.1.50\r\n";
+    let have = format!(
+        "GET /api/v1/photos/have HTTP/1.1\r\nHost: 172.16.1.66:8080\r\n\
+         User-Agent: Shortcuts/1300 CFNetwork/1568\r\nAccept: */*\r\n\
+         Accept-Encoding: gzip\r\nAuthorization: Bearer {}\r\nX-Name: IMG_0001\r\n\
+         X-Created: {T1}\r\n{forwarded}\r\n",
+        phone.token
+    );
+    for _ in 0..2 {
+        out.write_all(have.as_bytes()).unwrap();
+        assert_eq!(read_response(&mut reader), (200, "no".to_owned()));
+    }
+    let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"IMG_0001.HEIC\"\r\nContent-Type: image/heic\r\n\r\n\
+                 a photo\r\n--XyZ--\r\n";
+    let upload = format!(
+        "POST /api/v1/photos/upload HTTP/1.1\r\nHost: 172.16.1.66:8080\r\n\
+         User-Agent: Shortcuts/1300 CFNetwork/1568\r\nAccept: */*\r\n\
+         Accept-Encoding: gzip\r\nAuthorization: Bearer {}\r\nX-Name: IMG_0001\r\n\
+         X-Created: {T1}\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n\
+         Content-Length: {}\r\n{forwarded}\r\n",
+        phone.token,
+        body.len()
+    );
+    out.write_all(upload.as_bytes()).unwrap();
+    out.write_all(body).unwrap();
+    let (status, text) = read_response(&mut reader);
+    assert_eq!(status, 200, "{text}");
+    assert!(text.starts_with("uploaded "), "{text}");
+    out.write_all(have.as_bytes()).unwrap();
+    assert_eq!(read_response(&mut reader), (200, "yes".to_owned()));
+}
+
+/// The mistake that cost an hour on a real phone: the Authorization header
+/// pasted over with just the token, no Bearer. It works, and a request with
+/// no usable token is explained on the page.
+#[test]
+fn a_bare_token_works_and_a_missing_one_is_explained() {
+    let s = common::start("photos-bare-token");
+    let web = Browser::sign_in(s.addr);
+    let phone = web.phone("iPhone");
+    let ask = |authorization: Option<&str>| {
+        let mut h = vec![("X-Name", "IMG_0001"), ("X-Created", T1)];
+        if let Some(a) = authorization {
+            h.push(("Authorization", a));
+        }
+        request(s.addr, "GET", "/api/v1/photos/have", &h, b"")
+    };
+    let page = || web.get("/photos").text();
+    assert!(!page().contains("A request was refused"));
+
+    // No header at all (what the phone sent): 28 bytes, "sign in required".
+    let r = ask(None);
+    assert_eq!(r.status, 401);
+    assert_eq!(r.body.len(), 28, "{}", r.text());
+    assert!(page().contains("No Authorization header arrived"), "{}", page());
+    // A scheme that is not Bearer, and a token that is not one.
+    assert_eq!(ask(Some("Token hd1_abc")).status, 401);
+    assert!(page().contains("not Bearer followed by the token"), "{}", page());
+    assert_eq!(ask(Some("Bearer hd1_1_00")).status, 401);
+    assert!(page().contains("The token after Bearer was not recognized"), "{}", page());
+    assert_eq!(ask(Some("hd1_1_00")).status, 401);
+    assert!(page().contains("The token was not recognized"), "{}", page());
+
+    // The token alone, as pasted over the whole value, and the proper
+    // Bearer form, both work; a working token clears the notice.
+    let bare = ask(Some(&phone.token));
+    assert_eq!((bare.status, bare.text().as_str()), (200, "no"));
+    assert!(!page().contains("A request was refused"), "{}", page());
+    assert_eq!(ask(Some(&bearer(&phone.token))).text(), "no");
+    assert_eq!(ask(Some(&format!("bearer   {}  ", phone.token))).text(), "no");
+}
+
 /// A misconfigured Shortcut is told what is wrong, the page shows it, and
 /// nothing it sends is counted as backed up.
 #[test]
@@ -455,11 +571,38 @@ fn mistakes_are_explained_and_shown_on_the_page() {
         s.addr,
         "POST",
         "/api/v1/photos/upload",
+        &[("Authorization", &auth), ("X-Created", T1), ("Content-Type", "application/json")],
+        b"{}",
+    );
+    assert_eq!(r.status, 415);
+    assert!(r.text().contains("set Request Body to File"), "{}", r.text());
+    // A raw body (Request Body: File) is the photo, named by X-Name.
+    let r = request(
+        s.addr,
+        "POST",
+        "/api/v1/photos/upload",
         &[("Authorization", &auth), ("X-Created", T1), ("Content-Type", "image/heic")],
         b"raw bytes",
     );
-    assert_eq!(r.status, 415);
-    assert!(r.text().contains("Form"), "{}", r.text());
+    assert_eq!(r.status, 400);
+    assert!(r.text().contains("X-Name is missing"), "{}", r.text());
+    let r = request(
+        s.addr,
+        "POST",
+        "/api/v1/photos/upload",
+        &[
+            ("Authorization", &auth),
+            ("X-Name", "IMG_0042.HEIC"),
+            ("X-Created", T1),
+            ("Content-Type", "image/heic"),
+        ],
+        b"raw bytes",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.text().ends_with(" Photos/iPhone/IMG_0042.HEIC"), "{}", r.text());
+    assert!(
+        photos_in_drive(&s.app).iter().any(|(p, _, n)| p.ends_with("IMG_0042.HEIC") && *n == 1)
+    );
     let r = request(
         s.addr,
         "POST",
@@ -473,7 +616,6 @@ fn mistakes_are_explained_and_shown_on_the_page() {
     );
     assert_eq!(r.status, 400);
     assert_eq!(phone.upload(Some(".."), T1, b"photo").status, 400);
-    assert!(photos_in_drive(&s.app).is_empty());
     // A name with folders in it keeps only its last part, in this phone's
     // folder.
     let r = phone.upload(Some("../Documents/IMG_0009.HEIC"), T1, b"photo 9");
@@ -493,7 +635,7 @@ fn mistakes_are_explained_and_shown_on_the_page() {
     assert_eq!(phone.back_up("IMG_0001.HEIC", T1, b"photo"), "uploaded");
     let page = web.get("/photos").text();
     assert!(!page.contains("is not a date"), "{page}");
-    assert!(page.contains("<td>iPhone</td><td>2</td>"), "{page}");
+    assert!(page.contains("<td>iPhone</td><td>3</td>"), "{page}");
 }
 
 /// The usual way to use it: back up, then delete the photos from the

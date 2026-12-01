@@ -216,9 +216,14 @@ pub fn basic_credentials(request: &Request<'_, '_>) -> Option<(String, String)> 
 }
 
 pub fn bearer_token<'r>(request: &'r Request<'_, '_>) -> Option<&'r str> {
-    let value = request.header("authorization")?;
-    let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+    let value = request.header("authorization")?.trim();
+    match value.split_once(' ') {
+        Some((scheme, token)) => scheme.eq_ignore_ascii_case("bearer").then(|| token.trim()),
+        // A header holding only the token, which a Shortcut's author gets by
+        // pasting it over the whole value. Tokens name themselves (hd1_), so
+        // this opens nothing the same token did not.
+        None => value.starts_with("hd1_").then_some(value),
+    }
 }
 
 /// Basic credentials, where the password may also be one of the user's

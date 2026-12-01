@@ -1264,6 +1264,27 @@ Newest last. Each entry says what was decided, why, and when.
     considered: it reads the whole library each run. The `since` and
     hash `have` endpoints and `X-SHA256` are gone; an edited photo is not
     re-sent, and its original stays.
+  - **First real test, 2026-11-30: the Shortcut sent no usable
+    Authorization.** The phone showed "request timed out", but Traefik had
+    logged both requests as 401 of 28 bytes in 0 ms: "sign in required",
+    which homedrive sends only when no credentials arrived (a wrong token
+    is 29 bytes, "wrong credentials"). The page said to delete only
+    `PASTE-TOKEN-HERE` and keep `Bearer`, and the user replaced the whole
+    value with the token. The timeout was the phone still sending the
+    photo after the early refusal. Fixed three ways: the page now gives
+    the whole value to paste over the whole placeholder; a header of only
+    the token is accepted; and a request with no usable token is shown on
+    `/photos` with the reason, since it cannot be blamed on a phone. A
+    test sends requests the way Traefik forwards them, on one kept-open
+    connection, and `show_logs.yml --tags photos` shows what Traefik
+    logged.
+  - **Second real test, 2026-12-01: 415 on the upload.** The token now
+    worked, but Siri had built the POST with a raw file body, not a form,
+    and the server wanted a form. The upload now accepts either: the photo
+    as the whole body (Request Body: File, named by `X-Name`) or a form's
+    `file` field. JSON and URL-encoded bodies are still refused, with a
+    message saying to use File. The Siri prompt now asks for File, which
+    is one setting fewer.
   - **The upload is a form** (the `file` field carries the photo's name),
     and its time becomes the file's time.
   - **Problems are shown on `/photos`,** with each phone's count and last

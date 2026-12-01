@@ -576,9 +576,14 @@ or a Mac, so the page gives the prompt instead.
 
 - **A token that can only add.** `/photos` registers a device with
   `Access::Photos` (journal record 11; see Snapshots) and shows the token
-  once. The prompt carries the server's addresses and a placeholder where
-  the token goes, so the token never goes to Siri; the page explains how
-  to paste it into the two `Authorization` headers. The server checks
+  once, as the whole value of the `Authorization` header (`Bearer` and the
+  token). The prompt carries the server's addresses and a placeholder for
+  that value, so the token never goes to Siri, and the page says to paste
+  the line over all of the placeholder: with only part to replace, a
+  person replaced all of it with the bare token, and every request got
+  401 "sign in required". A header of only the token is accepted too (it
+  names itself, `hd1_`), and a refused request to the photo addresses is
+  recorded, with why, and shown on `/photos`. The server checks
   the token where requests arrive: it reaches `GET /api/v1/photos/have`
   and `POST /api/v1/photos/upload`, and everything else (the rest of the
   API, WebDAV, and the web pages, which take only a session) answers 403.
@@ -595,7 +600,7 @@ or a Mac, so the page gives the prompt instead.
   them. Hashing would read the whole library on every run; a photo edited
   after its backup is the cost, and its original stays.
 - **One request per file.** Shortcuts cannot slice a file, so the upload
-  is a form whose `file` field is the whole photo or video, streamed into
+  is the whole photo or video, as the request body or a form's `file` field, streamed into
   the store and hashed as it arrives (`write_file`). Its time becomes the
   file's time. A long video needs Traefik's read timeout raised;
   `ansible_playbooks` sets it.
