@@ -580,9 +580,10 @@ Do these steps on the iPhone, from `https://drive.example/photos`:
    Photos** has no filters, both `X-Created` headers say **ISO 8601**, and
    an **If** surrounds the second **Get Contents of URL**.
 3. Put the token in. Both **Get Contents of URL** actions have an
-   `Authorization` header reading `Bearer PASTE-TOKEN-HERE`. In each, open
-   the action's details and **Headers**, delete `PASTE-TOKEN-HERE` (keep
-   `Bearer` and the space), and paste the token from the page.
+   `Authorization` header whose value reads `PASTE-AUTHORIZATION-HERE`. In
+   each, open the action's details and **Headers**, tap the value, delete
+   all of it, and paste the line the page showed after you created the
+   token: the word `Bearer`, a space, and the token. Type nothing else.
 4. Plug the phone in and tap the play button once to start the first
    backup, which can take hours for a large library.
 
@@ -594,7 +595,16 @@ not sent again; the original stays in the drive.
 
 The token can only add photos to its own folder. It cannot read, list,
 replace, move or delete anything, and WebDAV, the sync API and the web
-pages refuse it. Revoke it on Devices if the phone is lost.
+pages refuse it. Revoke it on Devices if the phone is lost. A leaked
+token can still fill the account's quota with files until it is revoked,
+and the Shortcut holds it, so do not share the Shortcut (an iCloud link
+to it includes the token).
+
+If a request reaches the photo addresses without a usable token, the
+page says so, and why: no `Authorization` header, a header that is not
+`Bearer` and the token, or a token that was not recognized (copied
+wrongly, or revoked). A header holding only the token also works. The
+notice clears once a request with a working token arrives.
 
 The **Phones** table on the Photos page shows each phone's photos in the
 drive, when the last one arrived, and the last problem the Shortcut met,

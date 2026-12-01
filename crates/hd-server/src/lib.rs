@@ -50,6 +50,9 @@ pub struct App {
     /// The last problem each photo backup token's requests met, by device,
     /// for `/photos`: a Shortcut shows nobody the server's answers.
     pub(crate) photo_problems: Mutex<HashMap<u64, (i64, String)>>,
+    /// The last request to the photo addresses that carried no usable token,
+    /// and why: with no token there is no phone to blame it on.
+    pub(crate) photo_refused: Mutex<Option<(i64, String)>>,
 }
 
 /// In the data directory: when each drive's unusual-activity alert was
@@ -119,6 +122,7 @@ impl App {
             sessions: session::Sessions::new(web::SESSION_LIFETIME)?,
             pending: Mutex::new(HashMap::new()),
             photo_problems: Mutex::new(HashMap::new()),
+            photo_refused: Mutex::new(None),
         };
         app.check_capacity()?;
         if let Some(warning) = app.overcommitted() {
@@ -344,8 +348,9 @@ impl Handler for App {
         // A photo backup token reaches its two endpoints and nothing else.
         if let Some(route) = path.strip_prefix("/api/v1/") {
             let route = route.to_owned();
-            return self.authenticated(request, |app, req, who| {
-                if route.starts_with("photos/") {
+            let photos = route.starts_with("photos/");
+            let response = self.authenticated(request, |app, req, who| {
+                if photos {
                     app.photos_api(req, who, &route)
                 } else if who.photos_only() {
                     api::error(403, "a photo backup token can only add photos")
@@ -353,6 +358,10 @@ impl Handler for App {
                     app.api(req, who, &route)
                 }
             });
+            if photos && matches!(response.status, 401 | 429) {
+                self.note_photo_refused(request);
+            }
+            return response;
         }
         if let Some(rest) = path.strip_prefix("/dav/") {
             let rest = rest.to_owned();
