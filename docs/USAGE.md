@@ -608,7 +608,9 @@ notice clears once a request with a working token arrives.
 
 The **Phones** table on the Photos page shows each phone's photos in the
 drive, when the last one arrived, and the last problem the Shortcut met,
-in plain words, for example a date that is not set to ISO 8601.
+in plain words, for example a date that is not set to ISO 8601. The next
+request that succeeds clears it; the server's log keeps a line for every
+failed one, with the photo's name and the reason (`photo request failed`).
 
 It never deletes or replaces anything. A different photo with a name
 already in the folder (phones reuse names, and the Shortcuts app calls
