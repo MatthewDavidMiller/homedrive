@@ -584,21 +584,24 @@ or a Mac, so the page gives the prompt instead.
   401 "sign in required". A header of only the token is accepted too (it
   names itself, `hd1_`), and a refused request to the photo addresses is
   recorded, with why, and shown on `/photos`. The server checks
-  the token where requests arrive: it reaches `GET /api/v1/photos/have`
-  and `POST /api/v1/photos/upload`, and everything else (the rest of the
+  the token where requests arrive: it reaches `POST /api/v1/photos/missing`,
+  `POST /api/v1/photos/upload` and `GET /api/v1/photos/have`, and
+  everything else (the rest of the
   API, WebDAV, and the web pages, which take only a session) answers 403.
-  Those two endpoints take only such a token. Its folder is
+  Those endpoints take only such a token. Its folder is
   `Photos/<device name>`, so the name must be one folder name, and two
   photo tokens of one account cannot share it.
-- **Every photo is asked about.** The Shortcuts app filters photos only by
-  when they were taken, not when they reached the phone, so a date filter
-  would skip an old photo saved later. The Shortcut asks about each photo
-  by `X-Name` and `X-Created` (the second it was taken), and `have`
-  answers `yes` when the phone's folder holds a file of that name (or a
-  conflict copy of it) whose time is that second. It uploads on any other
-  answer, so a misconfigured Shortcut sends photos rather than skipping
-  them. Hashing would read the whole library on every run; a photo edited
-  after its backup is the cost, and its original stays.
+- **Every photo is listed, in one request.** The Shortcuts app filters
+  photos only by when they were taken, not when they reached the phone, so
+  a date filter would skip an old photo saved later. The Shortcut sends one
+  `name|created` line per photo to `missing`, which answers the line
+  numbers of those the phone's folder lacks: it holds no file of that name
+  (or a conflict copy of it) whose time is that second. Asking once per
+  photo (`have`, kept for older Shortcuts) took 2 to 6 seconds each on a
+  real phone, over an hour for 1,100, and every run repeated it. A line the
+  server cannot read counts as missing. Hashing would read the whole
+  library on every run; a photo edited after its backup is the cost, and
+  its original stays.
 - **One request per file.** Shortcuts cannot slice a file, so the upload
   is the whole photo or video, as the request body or a form's `file` field, streamed into
   the store and hashed as it arrives (`write_file`). Its time becomes the

@@ -25,7 +25,7 @@
 | M12 | macOS client | dropped | 2026-11-01 | No Mac to build or test on; see the Decision log |
 | M13 | Retire the previous file service | done | 2026-11-08 | Done in `ansible_playbooks` (a one-shot retirement playbook and an inventory helper, run 2026-11-08): the previous service, its database and cache, and the document manager are gone from VM1; the user deleted their data and old backup archives after the drill passed |
 | M14 | Client GUI | done, user sign-off pending | 2026-11-03 | Wizard, folder picker, status page, a History page, removing folders, signing out, start at sign-in, and a tray icon; `crates/hd-client/tests/gui.rs` passes on Linux and Windows |
-| M15 | Photo backup from an iPhone (Shortcut) | in progress, user test on an iPhone pending | 2026-11-27 | Released in 0.1.19. A Shortcut that Siri builds from a prompt on `/photos`, with an add-only photo token pasted in afterwards, asking about every photo by name and time; `crates/hd-server/tests/photos.rs`; see the 2026-11-26 and 2026-11-27 entries in the Decision log |
+| M15 | Photo backup from an iPhone (Shortcut) | in progress, user test on an iPhone pending | 2026-11-27 | Released in 0.1.20. A Shortcut that Siri builds from a prompt on `/photos`, with an add-only photo token pasted in afterwards, listing every photo by name and time in one request; `crates/hd-server/tests/photos.rs`; see the 2026-11-26 and 2026-11-27 entries in the Decision log |
 
 ## Context
 
@@ -1307,6 +1307,11 @@ Newest last. Each entry says what was decided, why, and when.
     server's log with its status, reason, device number, and the photo's
     name and date, never the token. The name is there to find the photo;
     names stay out of info-level logs.
+  - **One request instead of one per photo, 2026-12-05.** Each check took
+    2 to 6 seconds on the phone, so 1,100 photos needed over an hour and a
+    run ended in "timed out", starting over each time. The Shortcut now
+    posts one list to `photos/missing` and uploads the line numbers it gets
+    back. `have` stays for Shortcuts already built. Untested on an iPhone.
   - **The upload is a form** (the `file` field carries the photo's name),
     and its time becomes the file's time.
   - **Problems are shown on `/photos`,** with each phone's count and last

@@ -216,7 +216,7 @@ fn the_page_makes_a_photo_token_and_a_prompt_for_siri() {
     // The prompt is always there, with this server's addresses and no
     // token: the token is pasted into the built Shortcut.
     let prompt = &text[text.find("class=\"siri-prompt\"").unwrap()..];
-    assert!(prompt.contains("URL: http://test/api/v1/photos/have"), "{prompt}");
+    assert!(prompt.contains("URL: http://test/api/v1/photos/missing"), "{prompt}");
     assert!(prompt.contains("URL: http://test/api/v1/photos/upload"), "{prompt}");
     assert_eq!(prompt.matches("Authorization: PASTE-AUTHORIZATION-HERE").count(), 2, "{prompt}");
     assert!(text.contains("3. Put the token in the Shortcut"));
@@ -720,4 +720,28 @@ fn photos_deleted_from_the_phone_stay_in_the_drive() {
         assert_eq!(r.status, 200, "{name}");
         assert!(r.body == *data, "{name} came back different");
     }
+}
+
+#[test]
+fn one_request_lists_the_photos_the_drive_lacks() {
+    let s = common::start("photos-missing");
+    let web = Browser::sign_in(s.addr);
+    let phone = web.phone("iPhone");
+    let auth = bearer(&phone.token);
+    let missing = |list: &str| {
+        let h = [("Authorization", auth.as_str()), ("Content-Type", "text/plain")];
+        request(s.addr, "POST", "/api/v1/photos/missing", &h, list.as_bytes())
+    };
+    let list = format!("IMG_0001|{T1}\nIMG_0002|{T1}\nIMG_0001|{T2}");
+    assert_eq!(missing(&list).text(), "1\n2\n3");
+    assert_eq!(phone.back_up("IMG_0001.HEIC", T1, b"one"), "uploaded");
+    let r = missing(&list);
+    assert_eq!((r.status, r.text().as_str()), (200, "2\n3"));
+    // An unreadable line is sent for upload rather than skipped.
+    assert_eq!(missing(&format!("IMG_0001|{T1}\nodd line")).text(), "2");
+    assert_eq!(missing(&format!("IMG_0001|{T1}")).text(), "");
+    assert_eq!(missing("").text(), "");
+    let r = missing("IMG_0001|20 Nov 2026 at 09:00");
+    assert_eq!(r.status, 400);
+    assert!(r.text().contains("ISO 8601"), "{}", r.text());
 }

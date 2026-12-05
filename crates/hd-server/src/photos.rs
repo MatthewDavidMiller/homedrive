@@ -3,19 +3,25 @@
 //! server's address and the token filled in, that Siri turns into the
 //! Shortcut.
 //!
-//! The Shortcut goes through every photo on the phone, oldest first, and
-//! for each asks the server whether it has it, then uploads it if not.
-//! There is no date filter: the Shortcuts app can filter only by when a
-//! photo was taken, so a photo saved today with an old date would slip
-//! past one. Asking about every photo costs one small request each.
+//! The Shortcut lists every photo on the phone, oldest first, and sends the
+//! list in one request; the server answers with the ones it lacks, and only
+//! those are uploaded. A run that stops partway therefore does not repeat
+//! what it finished. There is no date filter: the Shortcuts app can filter
+//! only by when a photo was taken, so a photo saved today with an old date
+//! would slip past one.
 //!
 //! The Shortcut holds a **photo backup token**, a device token with
-//! [`Access::Photos`](hd_store::model::Access). It works only on the two
+//! [`Access::Photos`](hd_store::model::Access). It works only on the
 //! endpoints here, and only for its own folder, named by the device; the
 //! sync API, WebDAV and the web pages refuse it. A lost phone or a shared
 //! Shortcut can add photos, and nothing else.
 //!
-//! - `GET /api/v1/photos/have`, with `X-Name` (the photo's name, with or
+//! - `POST /api/v1/photos/missing`, with a body of one line per photo,
+//!   `name|created` (both as below), answers the numbers, counted from 1,
+//!   of the lines whose photo the folder does not hold, one per line. A line
+//!   it cannot read counts as missing; if it can read none, it answers 400.
+//! - `GET /api/v1/photos/have` (for Shortcuts built before `missing`), with
+//!   `X-Name` (the photo's name, with or
 //!   without its extension) and `X-Created` (when it was taken: RFC 3339,
 //!   which is the Shortcuts app's ISO 8601, or seconds since 1970),
 //!   answers the text `yes` when this phone's folder holds a photo of that
@@ -38,6 +44,7 @@
 //! photo token met is kept in memory and shown on `/photos`, and every
 //! failed request is logged as a warning with the photo's name.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use hd_common::{pathname, timefmt};
@@ -55,6 +62,8 @@ use crate::web::Session;
 pub const ROOT: &str = "Photos";
 /// The longest device name.
 pub const MAX_DEVICE: usize = 64;
+/// The longest list of photos: some hundreds of thousands of lines.
+const MAX_LIST: usize = 16 << 20;
 
 /// The folder for `device`, or why the name cannot be used. It must be one
 /// folder name that every client can make.
@@ -157,30 +166,39 @@ Limit off.
 
 2. Repeat with each item in the Photos from step 1. Inside the repeat:
 
-   a. Get Contents of URL
-      - URL: {origin}/api/v1/photos/have
-      - Method: GET
+   a. Text containing exactly: the Repeat Item's Name, then the character |, \
+then the Repeat Item's Date Created formatted as ISO 8601 with the time \
+included. No spaces.
+
+   End Repeat.
+
+3. Combine the Repeat Results with New Lines.
+
+4. Get Contents of URL
+   - URL: {origin}/api/v1/photos/missing
+   - Method: POST
+   - Headers:
+     - Authorization: {token}
+   - Request Body: File, with the Combined Text from step 3 as the file.
+   The reply is plain text with one number per line.
+
+5. Split the Contents of URL from step 4 by New Lines.
+
+6. Repeat with each item in the Split Text from step 5. Inside the repeat:
+
+   a. Get Item from List: the item at the index given by the Repeat Item, \
+from the Photos from step 1.
+
+   b. Get Contents of URL
+      - URL: {origin}/api/v1/photos/upload
+      - Method: POST
       - Headers:
         - Authorization: {token}
-        - X-Name: the Repeat Item's Name
-        - X-Created: the Repeat Item's Date Created, formatted as ISO 8601 \
-with the time included
-      The reply is the plain text \"yes\" or \"no\".
-
-   b. If the Contents of URL from step 2a is not \"yes\":
-
-      c. Get Contents of URL
-         - URL: {origin}/api/v1/photos/upload
-         - Method: POST
-         - Headers:
-           - Authorization: {token}
-           - X-Name: the Repeat Item's Name
-           - X-Created: the Repeat Item's Date Created, formatted as ISO 8601 \
-with the time included
-         - Request Body: File, with the Repeat Item as the file. Do not use \
-Form or JSON: the photo itself is the body.
-
-      End If.
+        - X-Name: the Name of the item from step 6a
+        - X-Created: the Date Created of the item from step 6a, formatted as \
+ISO 8601 with the time included
+      - Request Body: File, with the item from step 6a as the file. Do not \
+use Form or JSON: the photo itself is the body.
 
    End Repeat.
 
@@ -332,9 +350,9 @@ impl App {
              <li>Open the <strong>Shortcuts</strong> app, tap <strong>+</strong>, and paste \
              the text into the box at the bottom that asks what the Shortcut should do.</li>\
              <li>Check what Siri made: <em>Find Photos</em> has no filters (remove any, such \
-             as an empty <em>Album</em> one), both <em>X-Created</em> headers say \
-             <em>ISO 8601</em>, and there is an <em>If</em> around the second \
-             <em>Get Contents of URL</em>.</li>\
+             as an empty <em>Album</em> one), the date in the <em>Text</em> action and \
+             in the <em>X-Created</em> header say <em>ISO 8601</em>, and \
+             <em>Get Item from List</em> takes its index from the second repeat.</li>\
              </ol><textarea class=\"siri-prompt\" readonly rows=\"24\" \
              aria-label=\"The Shortcut prompt\">{}</textarea></section>",
             esc(&siri_prompt(origin))
@@ -355,8 +373,8 @@ impl App {
              </ol><p>The Shortcut now holds this phone's token, so do not share the Shortcut \
              (an iCloud link to it includes the token). If it is shared by mistake, revoke \
              the token on <a href=\"/devices\">Devices</a> and make a new one.</p>\
-             <p>The first action ends in <code>/photos/have</code>; the second, inside \
-             the <em>If</em>, ends in <code>/photos/upload</code>. If one is missed, the \
+             <p>The first action ends in <code>/photos/missing</code>; the second, inside \
+             the last repeat, ends in <code>/photos/upload</code>. If one is missed, the \
              notice below says a request came without a usable token.</p></section>\n\
              <section class=\"card\"><h2>4. Start the first backup</h2><p>Plug the phone in \
              and tap the play button once. The first run goes through every photo and can \
@@ -431,7 +449,8 @@ impl App {
                 self.photos_have(req, &who.user, &folder)
             }
             (Method::Post, "photos/upload") => self.photos_upload(req, who, &folder),
-            (_, "photos/have" | "photos/upload") => {
+            (Method::Post, "photos/missing") => self.photos_missing(req, &who.user, &folder),
+            (_, "photos/have" | "photos/missing" | "photos/upload") => {
                 return Response::text(405, "Method Not Allowed");
             }
             _ => return Response::text(404, "Not Found"),
@@ -487,6 +506,70 @@ impl App {
             })
         });
         Ok(Response::text(200, if have { "yes" } else { "no" }))
+    }
+
+    /// `POST /api/v1/photos/missing`: which of the phone's photos, one
+    /// `name|created` line each, the folder lacks, as line numbers.
+    fn photos_missing(
+        &self,
+        req: &mut Request<'_, '_>,
+        user: &str,
+        folder: &str,
+    ) -> Result<Response<'static>, (u16, String)> {
+        let body = req.read_body(MAX_LIST).map_err(|e| match e {
+            hd_http::BodyError::TooLarge => (413, "the list of photos is too long".to_owned()),
+            hd_http::BodyError::Broken => (400, "the list of photos could not be read".to_owned()),
+        })?;
+        let text = String::from_utf8_lossy(&body);
+        let now = timefmt::unix_ms();
+        let photos: Vec<Option<(&str, i64)>> = text
+            .lines()
+            .map(|line| {
+                let (name, created) = line.rsplit_once('|')?;
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((name, created_secs(created, now)?))
+            })
+            .collect();
+        if !photos.is_empty() && photos.iter().all(Option::is_none) {
+            return Err((
+                400,
+                "no line of the list is a photo: each is the Name, then |, then Date Created \
+                 as ISO 8601 with the time included"
+                    .into(),
+            ));
+        }
+        // The folder is read once and looked up by second, so a large library
+        // is not scanned once per photo.
+        let missing = self.store.read(|st| {
+            let mut held: HashMap<i64, Vec<&str>> = HashMap::new();
+            if let Some(ns) = st.user(user) {
+                for (path, e) in ns.subtree(folder) {
+                    if let Node::File { versions, .. } = &e.node
+                        && let Some(v) = versions.last()
+                    {
+                        let second = v.mtime_ms.div_euclid(1000);
+                        held.entry(second).or_default().push(pathname::name(path));
+                    }
+                }
+            }
+            let mut out = String::new();
+            for (n, photo) in photos.iter().enumerate() {
+                let have = photo.is_some_and(|(name, second)| {
+                    held.get(&second).is_some_and(|f| f.iter().any(|f| same_photo(f, name)))
+                });
+                if !have {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    let _ = write!(out, "{}", n + 1);
+                }
+            }
+            out
+        });
+        Ok(Response::text(200, &missing))
     }
 
     /// `POST /api/v1/photos/upload`: the photo, as the body or a form's `file` field.
@@ -729,11 +812,11 @@ mod tests {
     #[test]
     fn the_prompt_names_this_server_and_never_a_token() {
         let p = siri_prompt("https://drive.example.lan");
-        assert!(p.contains("URL: https://drive.example.lan/api/v1/photos/have"));
+        assert!(p.contains("URL: https://drive.example.lan/api/v1/photos/missing"));
         assert!(p.contains("URL: https://drive.example.lan/api/v1/photos/upload"));
         assert_eq!(p.matches("Authorization: PASTE-AUTHORIZATION-HERE").count(), 2);
         assert!(!p.contains("hd1_"));
-        assert!(p.contains("is not \"yes\""));
+        assert!(p.contains("Get Item from List"));
         assert!(p.contains("Request Body: File"));
         assert!(p.contains("Do not use Form or JSON"));
         assert!(p.contains("Add no filters at all"));
