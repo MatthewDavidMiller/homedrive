@@ -577,8 +577,9 @@ Do these steps on the iPhone, from `https://drive.example/photos`:
    this server's address in it but not the token, so Siri never sees the
    token. Open **Shortcuts**, tap **+**, and paste the prompt into the box
    that asks what the Shortcut should do. Check what Siri made: **Find
-   Photos** has no filters, both `X-Created` headers say **ISO 8601**, and
-   an **If** surrounds the second **Get Contents of URL**.
+   Photos** has no filters, the date in the **Text** action and in the
+   `X-Created` header say **ISO 8601**, and **Get Item from List** takes its
+   index from the second repeat.
 3. Put the token in. Both **Get Contents of URL** actions have an
    `Authorization` header whose value reads `PASTE-AUTHORIZATION-HERE`. In
    each, open the action's details and **Headers**, tap the value, delete
@@ -587,9 +588,10 @@ Do these steps on the iPhone, from `https://drive.example/photos`:
 4. Plug the phone in and tap the play button once to start the first
    backup, which can take hours for a large library.
 
-The Shortcut asks the server about every photo on the phone, by its name
-and the second it was taken, and uploads only the ones the drive lacks,
-so each run after the first sends only new photos, including old photos
+The Shortcut sends the server one list of every photo on the phone, by
+name and the second it was taken, and uploads only the ones the drive
+lacks. A Shortcut made before this asks about each photo instead, which is
+much slower; build it again to change over. Each run after the first sends only new photos, including old photos
 saved to the phone later. A photo edited on the phone after its backup is
 not sent again; the original stays in the drive.
 

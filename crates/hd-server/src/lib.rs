@@ -345,7 +345,7 @@ impl Handler for App {
                 _ => Response::text(405, "Method Not Allowed"),
             };
         }
-        // A photo backup token reaches its two endpoints and nothing else.
+        // A photo backup token reaches its own endpoints and nothing else.
         if let Some(route) = path.strip_prefix("/api/v1/") {
             let route = route.to_owned();
             let photos = route.starts_with("photos/");
