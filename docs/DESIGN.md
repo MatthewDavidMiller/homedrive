@@ -606,7 +606,9 @@ or a Mac, so the page gives the prompt instead.
   `ansible_playbooks` sets it.
 - **Problems are shown.** A Shortcut shows nobody the server's answers, so
   the last problem each token met is kept in memory and shown on
-  `/photos` with each phone's photo count and last arrival.
+  `/photos` with each phone's photo count and last arrival. Every failed
+  request is also logged as a warning with its status, reason, device number,
+  and the photo's name and date, never the token.
 - **Never a replacement, never a deletion.** Uploads use base `absent`,
   so a photo that reuses a name is kept beside it, dated in its name (a
 photo sent twice with different bytes becomes a conflict sibling), rather than

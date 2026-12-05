@@ -35,7 +35,8 @@
 //! backup is not sent again; the original stays in the drive.
 //!
 //! A Shortcut shows nobody the server's answers, so the last problem each
-//! photo token met is kept in memory and shown on `/photos`.
+//! photo token met is kept in memory and shown on `/photos`, and every
+//! failed request is logged as a warning with the photo's name.
 
 use std::fmt::Write as _;
 
@@ -442,6 +443,15 @@ impl App {
             }
             Err((status, why)) => {
                 self.photo_problem(*device_id, &why);
+                // `/photos` keeps only the last problem, and the next success
+                // clears it, so each failure also goes to the log. Quoted and
+                // cut short: the headers are the phone's own text.
+                let header = |name| req.header(name).unwrap_or("").chars().take(120).collect();
+                let (name, created): (String, String) = (header("x-name"), header("x-created"));
+                eprintln!(
+                    "hd-server: WARNING: photo request failed: {status} {route} device {device_id} \
+                     name {name:?} created {created:?}: {why:?}"
+                );
                 let mut r = Response::text(status, &why);
                 if status != 400 {
                     // The body may be half read: do not reuse the connection.
