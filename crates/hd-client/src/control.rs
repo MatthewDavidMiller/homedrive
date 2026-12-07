@@ -35,10 +35,10 @@ pub const REQUEST_TTL_MS: i64 = 3_600_000;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Request {
     pub at_ms: i64,
-    /// Deletions approved in one round, up to this many.
-    pub deletes: usize,
-    /// Changes approved in one round, up to this many.
-    pub changes: usize,
+    /// Deletions approved in one round, up to this many (`None`: not confirming).
+    pub deletes: Option<usize>,
+    /// Changes approved in one round, up to this many (`None`: not confirming).
+    pub changes: Option<usize>,
     /// Check every synced file against its recorded content now.
     pub verify: bool,
 }
@@ -48,8 +48,8 @@ impl Request {
         fsio::mkdir_durable(state_dir, 0o700)?;
         let text = J::O(vec![
             ("at_ms", J::I(self.at_ms)),
-            ("deletes", J::U(self.deletes as u64)),
-            ("changes", J::U(self.changes as u64)),
+            ("deletes", opt(self.deletes)),
+            ("changes", opt(self.changes)),
             ("verify", J::Bool(self.verify)),
         ])
         .render();
@@ -62,11 +62,11 @@ impl Request {
         let v = hd_api::parse(&bytes).ok()?;
         let r = Self {
             at_ms: hd_api::get_i64(&v, "at_ms").ok()?,
-            deletes: usize::try_from(hd_api::get_u64(&v, "deletes").ok()?).ok()?,
-            changes: usize::try_from(hd_api::get_u64(&v, "changes").ok()?).ok()?,
+            deletes: read_opt(&v, "deletes").filter(|&n| n > 0),
+            changes: read_opt(&v, "changes").filter(|&n| n > 0),
             verify: hd_api::get_bool(&v, "verify").ok()?,
         };
-        let age = timefmt::unix_ms() - r.at_ms;
+        let age = timefmt::unix_ms().saturating_sub(r.at_ms);
         (0..REQUEST_TTL_MS).contains(&age).then_some(r)
     }
 
@@ -183,7 +183,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hd-control-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(Request::read(&dir), None);
-        let r = Request { at_ms: timefmt::unix_ms(), deletes: 3, changes: 120, verify: true };
+        let r = Request {
+            at_ms: timefmt::unix_ms(),
+            deletes: Some(3),
+            changes: Some(120),
+            verify: true,
+        };
         r.write(&dir).unwrap();
         assert_eq!(Request::read(&dir), Some(r.clone()));
         Request::clear(&dir).unwrap();

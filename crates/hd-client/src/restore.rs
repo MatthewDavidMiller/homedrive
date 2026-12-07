@@ -13,7 +13,7 @@
 //! files restored from it, wherever they end up, are the files that were
 //! stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -62,18 +62,23 @@ pub fn restore(remote: &mut Remote, path: &str, to: &Path, manifest: &Path) -> R
     }
     // The whole listing, from the change feed's start.
     let mut files: BTreeMap<String, hd_api::VersionInfo> = BTreeMap::new();
-    let mut dirs = Vec::new();
+    let mut dirs: BTreeSet<String> = BTreeSet::new();
     let mut cursor = 0;
     loop {
         let page = remote.changes(cursor, 0)?;
         for c in page.changes {
             match c {
                 ChangeInfo::File { path, version, .. } => {
+                    dirs.remove(&path);
                     files.insert(path, version);
                 }
-                ChangeInfo::Dir { path, .. } => dirs.push(path),
+                ChangeInfo::Dir { path, .. } => {
+                    files.remove(&path);
+                    dirs.insert(path);
+                }
                 ChangeInfo::Deleted { path, .. } => {
                     files.remove(&path);
+                    dirs.remove(&path);
                 }
             }
         }
@@ -83,15 +88,26 @@ pub fn restore(remote: &mut Remote, path: &str, to: &Path, manifest: &Path) -> R
         }
     }
     let rel = |p: &str| pathname::rebase(p, path, "");
+    let check_local = |r: &str| -> Result<()> {
+        pathname::validate(r)?;
+        if cfg!(windows)
+            && let Some(why) = pathname::windows_problem(r)
+        {
+            return Err(Error::new(format!("{r}: {why}")));
+        }
+        Ok(())
+    };
     fsio::mkdir_all(to, 0o700)?;
     for d in dirs.iter().filter_map(|d| rel(d)).filter(|r| !r.is_empty()) {
-        fsio::mkdir_all(to.join(d), 0o700)?;
+        check_local(&d)?;
+        fsio::mkdir_all(to.join(&d), 0o700)?;
     }
     let mut report = Restored::default();
     let mut lines = Vec::new();
     for (p, v) in &files {
         let Some(r) = rel(p) else { continue };
         let r = if r.is_empty() { pathname::name(p).to_owned() } else { r };
+        check_local(&r)?;
         let target = to.join(&r);
         let parent = target.parent().ok_or_else(|| Error::new("no parent folder"))?;
         fsio::mkdir_all(parent, 0o700)?;

@@ -8,8 +8,10 @@ use hd_common::{Error, Result};
 fn command() -> Result<String> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_str().ok_or_else(|| Error::new("the program's path is not text"))?;
-    if exe.contains('"') {
-        return Err(Error::new("the program's path has a quotation mark in it"));
+    if exe.chars().any(|c| c.is_control() || matches!(c, '"' | '$' | '`' | '%'))
+        || (!cfg!(windows) && exe.contains('\\'))
+    {
+        return Err(Error::new("the program's path contains an unsafe character"));
     }
     Ok(format!("\"{exe}\" daemon"))
 }

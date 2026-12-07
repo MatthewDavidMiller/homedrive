@@ -1317,3 +1317,19 @@ Newest last. Each entry says what was decided, why, and when.
   - **Problems are shown on `/photos`,** with each phone's count and last
     arrival, since a Shortcut shows nobody the server's answers.
   - Formats are unchanged from 0.1.14.
+- **2026-12-07, 0.1.21: full-codebase review fixes.** Fixed issues
+  found across `hd-store`, `hd-server`, `hd-http`, `hd-client`, `hd-sys`,
+  `hd-common`, `hd-crypto`, and `hd-api`: conflict-naming hang for
+  31+ char device names, `scrub_metadata` / `Meta::open` recovery on
+  damaged superseded journals, `commit_group` rollback on write/sync
+  failure, GC run serialization, indirect-manifest list-part GC
+  protection, GC clock-jump & store-copy pinning, `write_file` GC gate
+  contention, `Move`/`Restore` descendant path validation, `rewind`
+  sibling-folder rebasing, `photos` media-class matching and burst
+  deduplication, `hd-http` buffer compaction & `Limit::pump` error
+  propagation, multipart quoted-semicolon filename parsing, WebDAV
+  `COPY` rollback & `Depth: 0`, client path validation, bit-rot repair
+  failure/race guards, `Service::stop_folder` state-dir race, `Request`
+  `Option<usize>` confirmation fields, HTTP client chunked/IPv6 support,
+  and Windows DLL search-order / OpenSSL TLS error-queue fixes. Store
+  and client state formats are unchanged.

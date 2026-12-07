@@ -376,7 +376,8 @@ pub fn atomic_replace(path: impl AsRef<Path>, data: &[u8], maximum: usize) -> Re
     if data.len() > maximum {
         return Err(Error::new("replacement exceeds its size limit"));
     }
-    if path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\")) {
         return Err(Error::new("invalid target path"));
     }
     let (dir, name) = split_path(path).ok_or_else(|| Error::new("invalid target path"))?;
@@ -970,6 +971,8 @@ pub struct Staged {
     file: Option<File>,
     path: PathBuf,
     done: bool,
+    #[cfg(target_os = "linux")]
+    acl_access: Option<Vec<u8>>,
 }
 
 impl Staged {
@@ -984,7 +987,13 @@ impl Staged {
             .unix_mode(0o600)
             .nofollow()
             .open(&path)?;
-        Ok(Self { file: Some(file), path, done: false })
+        Ok(Self {
+            file: Some(file),
+            path,
+            done: false,
+            #[cfg(target_os = "linux")]
+            acl_access: None,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -999,6 +1008,11 @@ impl Staged {
     /// one will replace) onto this one; see [`carry_attributes`]. Call
     /// before [`Staged::finish`], which fsyncs them.
     pub fn carry_attributes_from(&mut self, from: &Path) -> Carried {
+        #[cfg(target_os = "linux")]
+        {
+            self.acl_access =
+                hd_sys::posix::xattr_get(from, b"system.posix_acl_access").ok().flatten();
+        }
         carry_attributes(from, &self.path)
     }
 
@@ -1009,6 +1023,13 @@ impl Staged {
             file.set_modified(t)?;
         }
         os::set_mode(file, mode)?;
+        #[cfg(target_os = "linux")]
+        if let Some(acl) = &self.acl_access {
+            // `fchmod` overwrites `ACL_MASK` with the group mode bits; restore
+            // the copied access ACL so named ACL entries keep their mask.
+            let _ = hd_sys::posix::xattr_set(&self.path, b"system.posix_acl_access", acl);
+        }
+        let file = self.file()?;
         faults::hit("staged.sync")?;
         file.sync_all()?;
         faults::file_synced(file);

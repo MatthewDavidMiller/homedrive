@@ -276,8 +276,8 @@ fn a_quiet_folder_needs_no_round_until_there_is_news() {
     // Someone confirmed something.
     let request = hd_client::control::Request {
         at_ms: hd_common::timefmt::unix_ms(),
-        changes: 1,
-        deletes: 0,
+        changes: Some(1),
+        deletes: None,
         verify: false,
     };
     request.write(&w.dir.join("a-state")).unwrap();
@@ -1586,8 +1586,8 @@ fn ransomware_is_held_back_and_a_rewind_undoes_it() {
     let confirm = |changes: usize, deletes: usize| {
         hd_client::control::Request {
             at_ms: hd_common::timefmt::unix_ms(),
-            changes,
-            deletes,
+            changes: (changes > 0).then_some(changes),
+            deletes: (deletes > 0).then_some(deletes),
             verify: false,
         }
         .write(&w.dir.join("a-state"))

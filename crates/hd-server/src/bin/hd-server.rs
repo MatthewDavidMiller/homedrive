@@ -168,9 +168,51 @@ fn flags(allowed: &[&str]) -> Result<Vec<String>> {
     Ok(given)
 }
 
+/// Rejects any unknown CLI option or missing value so typos on protective
+/// flags (such as `--kepp` instead of `--keep`) never silently fall back to
+/// defaults.
+fn check_options(value_flags: &[&str], bool_flags: &[&str]) -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if value_flags.contains(&a) {
+            if i + 1 >= args.len() {
+                return Err(Error::new(format!("{a} needs a value")));
+            }
+            i += 2;
+        } else if bool_flags.contains(&a) {
+            i += 1;
+        } else {
+            return Err(Error::new(format!("unknown option {a}")));
+        }
+    }
+    Ok(())
+}
+
 fn arg(name: &str) -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(name: &str, value_flags: &[&str]) -> bool {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == name {
+            return true;
+        }
+        i += if value_flags.contains(&a) { 2 } else { 1 };
+    }
+    false
 }
 
 fn required(name: &str) -> Result<String> {
@@ -178,8 +220,10 @@ fn required(name: &str) -> Result<String> {
 }
 
 fn import() -> Result<()> {
+    let values = &["--user", "--dest"];
+    check_options(values, &["--absent"])?;
     let config = Config::from_env()?;
-    let absent = std::env::args().any(|a| a == "--absent");
+    let absent = has_flag("--absent", values);
     let req = J::O(vec![
         ("cmd", s("import")),
         ("user", s(required("--user")?)),
@@ -198,6 +242,7 @@ fn import() -> Result<()> {
 }
 
 fn prune() -> Result<()> {
+    check_options(&["--user", "--dir", "--match", "--older-than-days", "--keep"], &[])?;
     let config = Config::from_env()?;
     let number = |name: &str| -> Result<u64> {
         required(name)?.parse().map_err(|_| Error::new(format!("{name} must be a whole number")))
@@ -220,12 +265,14 @@ fn prune() -> Result<()> {
 }
 
 fn import_tree() -> Result<()> {
+    let values = &["--user", "--src", "--dest", "--versions", "--hash-cache"];
+    check_options(values, &["--only-missing"])?;
     let config = Config::from_env()?;
     let user = required("--user")?;
     let src = std::path::PathBuf::from(required("--src")?);
     let dest = arg("--dest").unwrap_or_default().trim_matches('/').to_owned();
     let versions = arg("--versions").map(std::path::PathBuf::from);
-    let only_missing = std::env::args().any(|a| a == "--only-missing");
+    let only_missing = has_flag("--only-missing", values);
     let mut out = std::io::stdout().lock();
     let mut cache = arg("--hash-cache").map(|p| HashCache::open(Path::new(&p), &src));
     let options =
@@ -276,11 +323,13 @@ fn read_accepted(file: &Path) -> Result<BTreeMap<String, [u8; 32]>> {
 }
 
 fn verify_tree() -> Result<()> {
+    let values = &["--user", "--src", "--dest", "--accepted", "--jobs", "--hash-cache"];
+    check_options(values, &["--quick", "--accept-skipped"])?;
     let config = Config::from_env()?;
     let user = required("--user")?;
     let src = std::path::PathBuf::from(required("--src")?);
     let dest = arg("--dest").unwrap_or_default().trim_matches('/').to_owned();
-    let quick = std::env::args().any(|a| a == "--quick");
+    let quick = has_flag("--quick", values);
     let accepted_file = arg("--accepted");
     let accepted = match &accepted_file {
         None => BTreeMap::new(),
@@ -338,7 +387,7 @@ fn verify_tree() -> Result<()> {
             String::new()
         }
     );
-    let accept = std::env::args().any(|a| a == "--accept-skipped");
+    let accept = has_flag("--accept-skipped", values);
     if r.is_clean() || (accept && r.is_clean_accepting_skipped()) {
         Ok(())
     } else if r.is_clean_accepting_skipped() {

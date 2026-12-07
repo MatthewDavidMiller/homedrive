@@ -97,12 +97,50 @@ fn file_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// A name without its extension: `IMG_0001.HEIC` and `IMG_0001` are the
-/// same photo's name.
-fn stem(name: &str) -> &str {
-    match name.rfind('.') {
-        Some(i) if i > 0 => &name[..i],
-        _ => name,
+/// Splits a photo name into `(stem, Some(ext))` only when it carries a real
+/// extension (`has_extension`), so names like `a.123456` keep their full stem.
+fn split_ext(name: &str) -> (&str, Option<&str>) {
+    if has_extension(name)
+        && let Some((stem, ext)) = name.rsplit_once('.')
+    {
+        (stem, Some(ext))
+    } else {
+        (name, None)
+    }
+}
+
+/// Coarse media class for an extension so an iOS HEIC->JPG conversion
+/// (`IMG_0001.JPG` vs `IMG_0001.HEIC`) still matches, while a photo and its
+/// video companion (`IMG_0001.HEIC` vs `IMG_0001.MOV`), RAW+JPEG pairs
+/// (`IMG_0001.DNG` vs `IMG_0001.JPG`), or non-media suffixes (`photo.1` vs
+/// `photo.2`) never mask each other.
+#[derive(PartialEq, Eq)]
+enum MediaClass<'a> {
+    Image,
+    Raw,
+    Video,
+    Other(&'a str),
+}
+
+fn media_class(ext: &str) -> MediaClass<'_> {
+    if matches!(
+        ext.to_ascii_uppercase().as_str(),
+        "HEIC" | "HEIF" | "JPG" | "JPEG" | "PNG" | "WEBP" | "GIF" | "TIF" | "TIFF"
+    ) {
+        MediaClass::Image
+    } else if matches!(ext.to_ascii_uppercase().as_str(), "DNG" | "CR2" | "CR3" | "NEF" | "ARW") {
+        MediaClass::Raw
+    } else if matches!(ext.to_ascii_uppercase().as_str(), "MOV" | "MP4" | "M4V" | "AVI" | "3GP") {
+        MediaClass::Video
+    } else {
+        MediaClass::Other(ext)
+    }
+}
+
+fn same_media(a: &str, b: &str) -> bool {
+    match (media_class(a), media_class(b)) {
+        (MediaClass::Other(x), MediaClass::Other(y)) => x.eq_ignore_ascii_case(y),
+        (x, y) => x == y,
     }
 }
 
@@ -110,12 +148,20 @@ fn stem(name: &str) -> &str {
 /// the same stem, or one kept beside another photo that had the name, which
 /// is dated (`RenderedImage (2026-11-20 140000).JPG`) or, if the same
 /// photo came twice with different bytes, a conflict copy
-/// (`IMG_0001 (conflict ...).HEIC`).
+/// (`IMG_0001 (conflict ...).HEIC`). When `name` carries an extension, the
+/// media class must match so companion files (`IMG_0001.HEIC` vs
+/// `IMG_0001.MOV`, RAW+JPEG pairs) never mask each other.
 fn same_photo(file: &str, name: &str) -> bool {
-    let (file, name) = (stem(file), stem(name));
-    file == name
-        || file
-            .strip_prefix(name)
+    let (file_stem, file_ext) = split_ext(file);
+    let (name_stem, name_ext) = split_ext(name);
+    if let Some(ne) = name_ext
+        && !file_ext.is_some_and(|fe| same_media(fe, ne))
+    {
+        return false;
+    }
+    file_stem == name_stem
+        || file_stem
+            .strip_prefix(name_stem)
             .is_some_and(|rest| rest.starts_with(" (conflict ") || is_dated(rest))
 }
 
@@ -135,6 +181,10 @@ fn is_dated(rest: &str) -> bool {
         && b[10..12].iter().all(u8::is_ascii_digit)
 }
 
+/// Earliest plausible photo timestamp: 1900-01-01T00:00:00Z, so digitized
+/// pre-1970 family photos are accepted while obviously bogus dates are not.
+const MIN_PHOTO_SECS: i64 = -2_208_988_800;
+
 /// When the photo was taken, in whole seconds: RFC 3339 (the Shortcuts
 /// app's ISO 8601 format) or seconds since 1970. A time the photo cannot
 /// have is `None`.
@@ -144,7 +194,10 @@ fn created_secs(text: &str, now_ms: i64) -> Option<i64> {
         Ok(secs) => secs,
         Err(_) => timefmt::parse_rfc3339(text)?.0,
     };
-    (secs > 0 && secs.saturating_mul(1000) <= now_ms.saturating_add(86_400_000)).then_some(secs)
+    (secs != 0
+        && secs >= MIN_PHOTO_SECS
+        && secs.saturating_mul(1000) <= now_ms.saturating_add(86_400_000))
+    .then_some(secs)
 }
 
 /// The words standing in for the Authorization header's whole value in the
@@ -542,23 +595,33 @@ impl App {
             ));
         }
         // The folder is read once and looked up by second, so a large library
-        // is not scanned once per photo.
+        // is not scanned once per photo. Each stored file satisfies at most
+        // one phone photo so burst/same-second duplicates are never skipped.
         let missing = self.store.read(|st| {
-            let mut held: HashMap<i64, Vec<&str>> = HashMap::new();
+            let mut held: HashMap<i64, Vec<(&str, bool)>> = HashMap::new();
             if let Some(ns) = st.user(user) {
                 for (path, e) in ns.subtree(folder) {
                     if let Node::File { versions, .. } = &e.node
                         && let Some(v) = versions.last()
                     {
                         let second = v.mtime_ms.div_euclid(1000);
-                        held.entry(second).or_default().push(pathname::name(path));
+                        held.entry(second).or_default().push((pathname::name(path), false));
                     }
                 }
             }
             let mut out = String::new();
             for (n, photo) in photos.iter().enumerate() {
                 let have = photo.is_some_and(|(name, second)| {
-                    held.get(&second).is_some_and(|f| f.iter().any(|f| same_photo(f, name)))
+                    held.get_mut(&second).is_some_and(|files| {
+                        if let Some((_, used)) =
+                            files.iter_mut().find(|(f, used)| !*used && same_photo(f, name))
+                        {
+                            *used = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
                 });
                 if !have {
                     if !out.is_empty() {
@@ -608,7 +671,7 @@ impl App {
         if req.body().declared_len().is_some_and(|n| n > max) {
             return Err((413, "the photo is larger than the server accepts".into()));
         }
-        if let Some(why) = self.over_quota(user, 0) {
+        if let Some(why) = self.over_quota(user, req.body().declared_len().unwrap_or(0)) {
             return Err((507, why));
         }
         let provenance = Provenance {
@@ -626,8 +689,16 @@ impl App {
             }
             let mut name = file_name(&fallback).map_err(|why| (400, why))?.to_owned();
             // The Shortcuts app's Name has no extension, so the body's own
-            // type gives it one.
+            // type gives it one. Keep the component within MAX_COMPONENT.
             if let Some(ext) = extension_for(&content_type).filter(|_| !has_extension(&name)) {
+                let room = pathname::MAX_COMPONENT.saturating_sub(ext.len() + 1);
+                if name.len() > room {
+                    let mut cut = room;
+                    while !name.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    name.truncate(cut);
+                }
                 name.push('.');
                 name.push_str(ext);
             }
@@ -678,13 +749,8 @@ impl App {
         });
         if taken.is_some_and(|ms| ms.div_euclid(1000) != provenance.mtime_ms.div_euclid(1000)) {
             let t = timefmt::rfc3339_millis(provenance.mtime_ms.div_euclid(1000), 0);
-            let (stem, ext) = match name.rfind('.') {
-                Some(i) if i > 0 => name.split_at(i),
-                _ => (name, ""),
-            };
-            let dated =
-                format!("{stem} ({} {}{}{}){ext}", &t[..10], &t[11..13], &t[14..16], &t[17..19]);
-            path = pathname::join(folder, &dated);
+            let label = format!("{} {}{}{}", &t[..10], &t[11..13], &t[14..16], &t[17..19]);
+            path = pathname::suffixed_name(&path, &label);
         }
         let result = self.store.write_file(user, &path, Base::Absent, data, limit, provenance);
         let c = match result {
@@ -697,12 +763,6 @@ impl App {
             }
             Err(e) => return Err((500, format!("{name} was not stored: {}", e.message()))),
         };
-        let size = self.store.read(|st| {
-            st.user(user)
-                .and_then(|ns| ns.get(&c.path))
-                .and_then(|e| e.node.current().map(|v| v.size))
-        });
-        self.note_commit(user, size.unwrap_or(0));
         let status = if c.unchanged {
             "unchanged"
         } else if c.conflict {
@@ -795,6 +855,10 @@ mod tests {
         assert!(same_photo("IMG_0001.HEIC", "IMG_0001"));
         assert!(same_photo("IMG_0001.HEIC", "IMG_0001.HEIC"));
         assert!(same_photo("IMG_0001.JPG", "IMG_0001.HEIC"));
+        assert!(!same_photo("IMG_0001.HEIC", "IMG_0001.MOV"));
+        assert!(!same_photo("IMG_0001.DNG", "IMG_0001.JPG"));
+        assert!(!same_photo("photo.1", "photo.2"));
+        assert!(same_photo("a.123456.JPG", "a.123456"));
         assert!(same_photo("IMG_0001 (conflict iPhone 1 2026-11-27 10.15.30).HEIC", "IMG_0001"));
         assert!(!same_photo("IMG_00011.HEIC", "IMG_0001"));
         assert!(!same_photo("IMG_0001 (restored).HEIC", "IMG_0001"));
@@ -804,6 +868,7 @@ mod tests {
         assert_eq!(created_secs("2026-11-27T10:15:30-05:00", now), Some(1_795_792_530));
         assert_eq!(created_secs("2026-11-27T15:15:30Z", now), Some(1_795_792_530));
         assert_eq!(created_secs("1795792530", now), Some(1_795_792_530));
+        assert_eq!(created_secs("1969-07-20T20:17:40Z", now), Some(-14_182_940));
         assert_eq!(created_secs("0", now), None);
         assert_eq!(created_secs("27 Nov 2026 at 10:15", now), None);
         assert_eq!(created_secs("1900000000", now), None);

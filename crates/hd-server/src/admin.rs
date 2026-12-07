@@ -476,6 +476,10 @@ pub fn import_tree(
     for rel in files {
         let abs = src.join(&rel);
         let target = pathname::join(dest, &rel);
+        if pathname::validate(&target).is_err() {
+            report.skipped.push(rel);
+            continue;
+        }
         let current = stat(data_dir, user, &target)?;
         if only_missing && current.is_some() {
             report.present += 1;
@@ -490,8 +494,13 @@ pub fn import_tree(
             report.changed_here.push(target);
             continue;
         }
-        let mut base = current.map(|c| c.version);
-        if let Some(vdir) = versions {
+        let mut base = current.as_ref().map(|c| c.version);
+        // Only import historical `.v<secs>` versions when the path has no
+        // current version yet, so resuming or re-running never appends older
+        // versions on top of newer ones (breaking oldest-first ordering).
+        if current.is_none()
+            && let Some(vdir) = versions
+        {
             let dir = vdir.join(pathname::parent(&rel));
             let prefix = format!("{}.v", pathname::name(&rel));
             let mut old: Vec<(i64, PathBuf)> = fs::read_dir(&dir)

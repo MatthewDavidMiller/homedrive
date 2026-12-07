@@ -155,7 +155,7 @@ impl KeyParams {
             return Err(Error::new("unknown encryption format"));
         }
         let unhex = |s: &str, out: &mut [u8]| -> Result<()> {
-            if s.len() != out.len() * 2 {
+            if !s.is_ascii() || s.len() != out.len() * 2 {
                 return Err(bad());
             }
             for (i, o) in out.iter_mut().enumerate() {
@@ -442,5 +442,12 @@ mod tests {
         let label = k.sealed_name(STANDALONE_NAME).unwrap();
         assert_eq!(open(&mut input, &k, &label, &mut out).unwrap(), STANDALONE_NAME);
         assert_eq!(out, b"tar bytes");
+        // Non-ASCII UTF-8 hex of matching byte length must return Err, not panic.
+        let bad_utf8 = format!(
+            r#"{{"format":1,"kdf":"scrypt","log_n":10,"r":8,"p":1,"salt":"aé{}","check":"{}"}}"#,
+            "0".repeat(29),
+            "0".repeat(64)
+        );
+        assert!(KeyParams::from_json(bad_utf8.as_bytes()).is_err());
     }
 }

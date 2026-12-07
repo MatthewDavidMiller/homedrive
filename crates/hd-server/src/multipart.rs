@@ -44,19 +44,79 @@ impl std::fmt::Debug for Multipart<'_> {
     }
 }
 
+/// Maximum preamble bytes allowed before the first multipart boundary.
+const MAX_PREAMBLE: usize = 64 * 1024;
+
+/// Iterates `;`-separated header parameters without splitting inside quoted
+/// strings, yielding `(key, unquoted_value)` pairs.
+fn header_params(header: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = header.as_bytes();
+    // Skip the leading value before the first ';'.
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b';' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        i += 1; // skip ';'
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        let key = header[k_start..i].trim().to_owned();
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1; // skip opening '"'
+            let mut s = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    s.push(bytes[i] as char);
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = header[i..].chars().next().unwrap_or_default();
+                    s.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            // Advance to next ';' if anything trails the closing quote.
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            s
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            header[v_start..i].trim().to_owned()
+        };
+        out.push((key, val));
+    }
+    out
+}
+
 /// The boundary of a `multipart/form-data` content type.
 pub fn boundary(content_type: &str) -> Option<String> {
-    let mut parts = content_type.split(';');
-    if !parts.next()?.trim().eq_ignore_ascii_case("multipart/form-data") {
+    let media = content_type.split(';').next()?.trim();
+    if !media.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
-    for p in parts {
-        let (k, v) = p.trim().split_once('=')?;
-        if k.trim().eq_ignore_ascii_case("boundary") {
-            let v = v.trim().trim_matches('"');
-            if !v.is_empty() && v.len() <= MAX_BOUNDARY {
-                return Some(v.to_owned());
-            }
+    for (k, v) in header_params(content_type) {
+        if k.eq_ignore_ascii_case("boundary") && !v.is_empty() && v.len() <= MAX_BOUNDARY {
+            return Some(v);
         }
     }
     None
@@ -68,12 +128,9 @@ fn bad(why: &str) -> io::Error {
 
 /// The value of `key="..."` in a Content-Disposition header.
 fn disposition_param(header: &str, key: &str) -> Option<String> {
-    for p in header.split(';').skip(1) {
-        let (k, v) = p.trim().split_once('=')?;
-        if k.trim().eq_ignore_ascii_case(key) {
-            let v = v.trim();
-            let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
-            return Some(v.replace("\\\"", "\"").replace("\\\\", "\\"));
+    for (k, v) in header_params(header) {
+        if k.eq_ignore_ascii_case(key) {
+            return Some(v);
         }
     }
     None
@@ -138,9 +195,18 @@ impl<'r> Multipart<'r> {
     /// Moves to the next part; `None` after the last.
     pub fn next_part(&mut self) -> io::Result<Option<Part>> {
         let mut sink = [0_u8; 16 * 1024];
+        let mut preamble = 0_usize;
         while matches!(self.state, State::Preamble | State::InPart) {
-            if self.part_bytes(&mut sink)? == 0 && self.state != State::AtDelimiter {
+            let is_preamble = self.state == State::Preamble;
+            let n = self.part_bytes(&mut sink)?;
+            if n == 0 && self.state != State::AtDelimiter {
                 return Err(bad("the form data ended early"));
+            }
+            if is_preamble {
+                preamble = preamble.saturating_add(n);
+                if preamble > MAX_PREAMBLE {
+                    return Err(bad("multipart preamble too large"));
+                }
             }
         }
         if self.state == State::Done {
@@ -296,5 +362,15 @@ mod tests {
         assert_eq!(boundary("multipart/form-data; boundary=\"a b\"").as_deref(), Some("a b"));
         assert_eq!(boundary("text/plain; boundary=abc"), None);
         assert_eq!(boundary("multipart/form-data"), None);
+        assert_eq!(
+            disposition_param(r#"form-data; name="file"; filename="report;final.pdf""#, "filename")
+                .as_deref(),
+            Some("report;final.pdf")
+        );
+        assert_eq!(
+            disposition_param(r#"form-data; name="file"; filename="a\\b\"c.txt""#, "filename")
+                .as_deref(),
+            Some(r#"a\b"c.txt"#)
+        );
     }
 }

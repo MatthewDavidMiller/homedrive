@@ -46,10 +46,13 @@ impl Store {
         let mut report = ScrubReport::default();
         let objects = self.objects();
         for kind in Kind::ALL {
-            objects.for_each(kind, |id, _, meta| {
+            if report.stopped {
+                break;
+            }
+            objects.for_each_while(kind, |id, _, meta| {
                 if stop.load(Ordering::Relaxed) {
                     report.stopped = true;
-                    return Ok(());
+                    return Ok(false);
                 }
                 // A read error is retried once, then treated as damage.
                 let health = objects.check(kind, &id).or_else(|_| objects.check(kind, &id));
@@ -72,7 +75,7 @@ impl Store {
                 {
                     std::thread::sleep(wait);
                 }
-                Ok(())
+                Ok(true)
             })?;
         }
         if !report.stopped {

@@ -195,9 +195,9 @@ fn decide_content(
         let t = timefmt::rfc3339_millis(now / 1000, 0);
         let stamp = format!("{} {}{}", &t[..10], &t[11..13], &t[14..16]);
         let mut name = pathname::conflict_name(path, &provenance.device, &stamp);
-        let mut n = 2;
+        let mut n = 2_usize;
         while ns.is_some_and(|ns| ns.get(&name).is_some()) {
-            name = pathname::conflict_name(path, &format!("{} {n}", provenance.device), &stamp);
+            name = pathname::conflict_name_n(path, &provenance.device, &stamp, n);
             n += 1;
         }
         (name, Origin::Conflict, true)
@@ -219,11 +219,17 @@ fn decide_content(
     (Some(op), Committed { path: target, version: 0, conflict, unchanged: false })
 }
 
-/// Coordination between commits and garbage collection.
+/// Coordination between commits, store copies, and garbage collection.
 #[derive(Debug, Default)]
 pub(crate) struct GcGate {
+    /// Serializes garbage collection runs (including dry runs) so two runs
+    /// never race on `touched` or `gc-trash/`.
+    pub(crate) run_lock: Mutex<()>,
     pub(crate) gate: RwLock<()>,
     pub(crate) touched: Mutex<Touched>,
+    /// Active store copies that rely on objects referenced by their metadata
+    /// snapshot remaining in `chunks/`/`manifests/`.
+    pub(crate) copy_pins: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -248,10 +254,17 @@ fn current_version(entry: Option<&Entry>) -> Option<&crate::model::Version> {
 
 impl Store {
     /// Stores a stream as chunks and a manifest. `max_size` bounds it.
-    fn store_stream(&self, reader: impl Read, max_size: u64) -> Result<FileContent> {
+    /// Returns the content and every object ID it wrote or reused so the
+    /// caller can protect them under the GC gate before committing.
+    fn store_stream(
+        &self,
+        reader: impl Read,
+        max_size: u64,
+    ) -> Result<(FileContent, Vec<(Kind, ObjectId)>)> {
         let objects = self.objects();
         let mut chunker = Chunker::new(reader)?;
         let mut chunks = Vec::new();
+        let mut used = Vec::new();
         // Each chunk is stored from the chunker's own buffer, not a copy.
         let mut offset = 0_u64;
         while let Some((id, data)) = chunker.next_piece()? {
@@ -263,12 +276,18 @@ impl Store {
             objects.put_claimed(Kind::Chunk, &id, data)?;
             let len = u32::try_from(data.len()).map_err(|_| Error::new("chunk too large"))?;
             chunks.push((id, len));
+            used.push((Kind::Chunk, id));
         }
         let summary = chunker.finish()?;
         let manifest = Manifest { size: summary.len, sha256: summary.sha256, chunks };
-        let id = manifest.store(objects)?;
+        let (id, part_ids) = manifest.store_with_parts(objects)?;
+        self.gc.touch(part_ids.iter().copied());
         self.gc.touch([id]);
-        Ok(FileContent { manifest: id, size: summary.len, sha256: summary.sha256 })
+        for part in part_ids {
+            used.push((Kind::Chunk, part));
+        }
+        used.push((Kind::Manifest, id));
+        Ok((FileContent { manifest: id, size: summary.len, sha256: summary.sha256 }, used))
     }
 
     /// Checks uploaded chunks and stores their manifest: every chunk must
@@ -316,12 +335,18 @@ impl Store {
         if whole.finish().map_err(|_| Error::new("SHA-256 failed"))? != sha256 {
             return Err(Error::new("the chunks do not hash to the file's SHA-256"));
         }
-        let id = manifest.store(objects)?;
+        let (id, part_ids) = manifest.store_with_parts(objects)?;
+        self.gc.touch(part_ids);
         self.gc.touch([id]);
         Ok(FileContent { manifest: id, size, sha256 })
     }
 
     /// Stores a stream and commits it as a version of `path`.
+    ///
+    /// Does not hold the GC gate across the network/stream read so one slow
+    /// upload cannot stall GC and block all other writers. Instead, once the
+    /// stream finishes, all referenced objects are touched and re-checked
+    /// under the gate before committing.
     pub fn write_file(
         &self,
         user: &str,
@@ -331,8 +356,18 @@ impl Store {
         max_size: u64,
         provenance: &Provenance,
     ) -> Result<Committed> {
+        let (content, used) = self.store_stream(reader, max_size)?;
         let _gate = self.gc.gate.read().unwrap_or_else(PoisonError::into_inner);
-        let content = self.store_stream(reader, max_size)?;
+        self.gc.touch(used.iter().map(|(_, id)| *id));
+        let objects = self.objects();
+        for (kind, id) in &used {
+            if !objects.contains(*kind, id) {
+                return Err(Error::new(format!(
+                    "{} {id} was moved during upload; try again",
+                    kind.name()
+                )));
+            }
+        }
         self.commit_content(user, path, base, &content, provenance)
     }
 
@@ -438,6 +473,11 @@ impl<'a> FileReader<'a> {
         if offset > self.manifest.size {
             return Err(Error::new("offset past the end of the file"));
         }
+        if offset == 0 {
+            self.whole = Some(Sha256::new().map_err(|_| Error::new("SHA-256 failed"))?);
+        } else {
+            self.whole = None;
+        }
         let mut start = 0_u64;
         self.next_chunk = self.manifest.chunks.len();
         self.buf.clear();
@@ -451,9 +491,6 @@ impl<'a> FileReader<'a> {
                 break;
             }
             start = end;
-        }
-        if offset != 0 {
-            self.whole = None;
         }
         self.remaining = self.manifest.size - offset;
         Ok(())

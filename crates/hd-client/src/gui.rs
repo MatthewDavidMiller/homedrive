@@ -922,8 +922,8 @@ impl Gui {
         {
             let _ = control::Request {
                 at_ms: timefmt::unix_ms(),
-                deletes: st.held_deletes.unwrap_or(0),
-                changes: st.held_changes.unwrap_or(0),
+                deletes: st.held_deletes,
+                changes: st.held_changes,
                 verify: false,
             }
             .write(&folder.state_dir);

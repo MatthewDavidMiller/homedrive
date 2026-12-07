@@ -34,7 +34,7 @@ use hd_crypto::Sha256;
 use crate::Store;
 use crate::manifest::Manifest;
 use crate::model::Node;
-use crate::objects::{Health, Kind};
+use crate::objects::Kind;
 
 /// The most threads a check may use.
 pub const MAX_JOBS: usize = 16;
@@ -200,6 +200,18 @@ fn parallel_map<T: Sync, R: Send>(
     results.into_iter().map(|(_, r)| r).collect()
 }
 
+struct CheckedVersion {
+    user: String,
+    path: String,
+    version: u64,
+    manifest: ObjectId,
+    size: u64,
+    sha256: [u8; 32],
+    current: bool,
+}
+
+type ManifestVerdict = (Option<String>, usize, Option<(u64, [u8; 32])>);
+
 impl Store {
     /// A check of every version. With `deep`, every chunk of every version
     /// is read and verified, and every file's hash recomputed.
@@ -208,15 +220,21 @@ impl Store {
     }
 
     pub fn fsck_with(&self, options: &FsckOptions) -> Result<FsckReport> {
-        // Every (user, path, version, manifest), live and trashed.
-        // The last flag: the version is a live file's current one.
-        let versions: Vec<(String, String, u64, ObjectId, bool)> = self.read(|state| {
+        let versions: Vec<CheckedVersion> = self.read(|state| {
             let mut out = Vec::new();
             let mut add = |user: &str, path: &str, node: &Node, live: bool| {
                 if let Node::File { versions, .. } = node {
                     for (i, v) in versions.iter().enumerate() {
                         let current = live && i + 1 == versions.len();
-                        out.push((user.to_owned(), path.to_owned(), v.id, v.manifest, current));
+                        out.push(CheckedVersion {
+                            user: user.to_owned(),
+                            path: path.to_owned(),
+                            version: v.id,
+                            manifest: v.manifest,
+                            size: v.size,
+                            sha256: v.sha256,
+                            current,
+                        });
                     }
                 }
             };
@@ -239,14 +257,14 @@ impl Store {
         // live file's current one.
         let mut slot: HashMap<ObjectId, usize> = HashMap::new();
         let mut manifests: Vec<(ObjectId, bool)> = Vec::new();
-        for (_, _, _, manifest, current) in &versions {
-            if let Some(&i) = slot.get(manifest) {
+        for v in &versions {
+            if let Some(&i) = slot.get(&v.manifest) {
                 if let Some(m) = manifests.get_mut(i) {
-                    m.1 |= *current;
+                    m.1 |= v.current;
                 }
             } else {
-                slot.insert(*manifest, manifests.len());
-                manifests.push((*manifest, *current));
+                slot.insert(v.manifest, manifests.len());
+                manifests.push((v.manifest, v.current));
             }
         }
         report.manifests = manifests.len();
@@ -255,8 +273,8 @@ impl Store {
         let started = Instant::now();
         let bytes = AtomicU64::new(0);
         let seen: Seen = Mutex::new(HashMap::new());
-        // (verdict, chunk references checked) per manifest, in `manifests` order.
-        let mut verdicts: Vec<(Option<String>, usize)> = vec![(None, 0); manifests.len()];
+        // (verdict, chunk references checked, manifest (size, sha256)) per manifest.
+        let mut verdicts: Vec<ManifestVerdict> = vec![(None, 0, None); manifests.len()];
 
         // The manifests that need their bytes read in order, to recompute
         // the file hash (or, shallow, all of them: that only looks).
@@ -274,8 +292,9 @@ impl Store {
         );
         let checked = parallel_map(jobs, &whole, |&i| {
             let id = manifests.get(i).map(|m| m.0);
-            let r =
-                id.map_or((None, 0), |id| self.check_manifest(&id, options.deep, &seen, &bytes));
+            let r = id.map_or((None, 0, None), |id| {
+                self.check_manifest(&id, options.deep, &seen, &bytes)
+            });
             progress.finished_one();
             r
         });
@@ -324,7 +343,7 @@ impl Store {
             let known = lock(&seen);
             for (&i, manifest) in rest.iter().zip(loaded) {
                 let verdict = match manifest {
-                    Err(problem) => (Some(problem), 0),
+                    Err(problem) => (Some(problem), 0, None),
                     Ok(manifest) => {
                         let mut count = 0;
                         let mut problem = None;
@@ -336,7 +355,7 @@ impl Store {
                                 break;
                             }
                         }
-                        (problem, count)
+                        (problem, count, Some((manifest.size, manifest.sha256)))
                     }
                 };
                 if let Some(v) = verdicts.get_mut(i) {
@@ -346,13 +365,24 @@ impl Store {
         }
 
         report.chunks = verdicts.iter().map(|v| v.1).sum();
-        for (user, path, version, manifest, current) in versions {
-            let problem =
-                slot.get(&manifest).and_then(|&i| verdicts.get(i)).and_then(|v| v.0.as_ref());
+        for cv in versions {
+            let entry = slot.get(&cv.manifest).and_then(|&i| verdicts.get(i));
+            let problem = entry.and_then(|v| v.0.as_deref()).or_else(|| {
+                entry.and_then(|v| v.2).and_then(|(m_size, m_sha)| {
+                    (m_size != cv.size || m_sha != cv.sha256)
+                        .then_some("version metadata does not match its manifest")
+                })
+            });
             if let Some(problem) = problem {
-                report.problems.push(format!("{user}:{path} (version {version}): {problem}"));
-                if current {
-                    report.damaged_current.push(DamagedVersion { user, path, version });
+                report
+                    .problems
+                    .push(format!("{}:{} (version {}): {problem}", cv.user, cv.path, cv.version));
+                if cv.current {
+                    report.damaged_current.push(DamagedVersion {
+                        user: cv.user,
+                        path: cv.path,
+                        version: cv.version,
+                    });
                 }
             }
         }
@@ -362,28 +392,23 @@ impl Store {
     /// The manifest `id` lists, read without moving anything, or what is
     /// wrong with it.
     fn load_manifest(&self, id: &ObjectId) -> std::result::Result<Manifest, String> {
-        let objects = self.objects();
-        match objects.peek(Kind::Manifest, id) {
-            Ok(Ok(_)) => {}
-            Ok(Err(Health::Missing)) => return Err(format!("manifest {id} is missing")),
-            Ok(Err(h)) => return Err(format!("manifest {id} is damaged: {h:?}")),
-            Err(e) => return Err(format!("manifest {id} cannot be read: {e}")),
-        }
-        Manifest::load_readonly(objects, id).map_err(|e| format!("manifest {id}: {e}"))
+        Manifest::load_readonly(self.objects(), id).map_err(|e| format!("manifest {id}: {e}"))
     }
 
-    /// One manifest's verdict (`None` when it is sound) and how many chunk
-    /// references it checked.
+    /// One manifest's verdict (`None` when it is sound), how many chunk
+    /// references it checked, and its `(size, sha256)` when loaded.
     fn check_manifest(
         &self,
         id: &ObjectId,
         deep: bool,
         seen: &Seen,
         bytes: &AtomicU64,
-    ) -> (Option<String>, usize) {
+    ) -> ManifestVerdict {
         let mut chunks = 0;
-        let problem = self.check_manifest_inner(id, deep, seen, bytes, &mut chunks).err();
-        (problem, chunks)
+        let mut info = None;
+        let problem =
+            self.check_manifest_inner(id, deep, seen, bytes, &mut chunks, &mut info).err();
+        (problem, chunks, info)
     }
 
     fn check_manifest_inner(
@@ -393,10 +418,13 @@ impl Store {
         seen: &Seen,
         bytes: &AtomicU64,
         chunks: &mut usize,
+        info: &mut Option<(u64, [u8; 32])>,
     ) -> std::result::Result<(), String> {
         let objects = self.objects();
         let manifest = self.load_manifest(id)?;
-        let mut whole = if deep { Sha256::new().ok() } else { None };
+        *info = Some((manifest.size, manifest.sha256));
+        let mut whole =
+            if deep { Some(Sha256::new().map_err(|_| "SHA-256 failed".to_owned())?) } else { None };
         for (chunk, len) in &manifest.chunks {
             let known = lock(seen).get(chunk).copied();
             if known == Some(None) {

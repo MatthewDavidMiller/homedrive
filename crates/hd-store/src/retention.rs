@@ -78,6 +78,9 @@ impl Policy {
 /// The bucket an old version falls in; the newest version in each bucket
 /// is kept. `None` means "younger than keep_all": always kept.
 fn bucket(created_ms: i64, now_ms: i64, p: &Policy) -> Option<(u8, i64)> {
+    if p.keep_all_ms == i64::MAX {
+        return None;
+    }
     let age = now_ms.saturating_sub(created_ms);
     if age < p.keep_all_ms {
         None
@@ -113,7 +116,9 @@ pub fn plan(state: &State, now_ms: i64, policy: &Policy) -> Vec<Op> {
             }
         }
         for item in ns.trash.values() {
-            if now_ms.saturating_sub(item.deleted_ms) >= policy.trash_ms {
+            if policy.trash_ms != i64::MAX
+                && now_ms.saturating_sub(item.deleted_ms) >= policy.trash_ms
+            {
                 ops.push(Op::Purge { user: user.clone(), trash_id: item.id });
             }
         }

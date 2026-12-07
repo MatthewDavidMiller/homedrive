@@ -258,6 +258,7 @@ impl ChangeInfo {
 
     pub fn from_json(v: &Value) -> Result<Self> {
         let path = get_str(v, "path")?;
+        hd_common::pathname::validate(&path)?;
         let seq = get_u64(v, "seq")?;
         Ok(match get_str(v, "kind")?.as_str() {
             "file" => ChangeInfo::File {
@@ -431,8 +432,10 @@ impl CommitResult {
     }
 
     pub fn from_json(v: &Value) -> Result<Self> {
+        let path = get_str(v, "path")?;
+        hd_common::pathname::validate(&path)?;
         Ok(Self {
-            path: get_str(v, "path")?,
+            path,
             version: get_u64(v, "version")?,
             conflict: get_bool(v, "conflict")?,
             unchanged: get_bool(v, "unchanged")?,
@@ -723,6 +726,14 @@ mod tests {
             r#"{"path":"x","base":-1,"size":1,"sha256":"00","mtime_ms":1,"chunks":[]}"#,
         ] {
             assert!(CommitRequest::from_json(&parse(bad.as_bytes()).unwrap()).is_err(), "{bad}");
+        }
+        for bad_path in ["../evil", "/etc/passwd", "a/../b"] {
+            let change = format!(r#"{{"path":"{bad_path}","seq":1,"kind":"dir"}}"#);
+            assert!(ChangeInfo::from_json(&parse(change.as_bytes()).unwrap()).is_err());
+            let commit = format!(
+                r#"{{"path":"{bad_path}","version":1,"conflict":false,"unchanged":false}}"#
+            );
+            assert!(CommitResult::from_json(&parse(commit.as_bytes()).unwrap()).is_err());
         }
     }
 

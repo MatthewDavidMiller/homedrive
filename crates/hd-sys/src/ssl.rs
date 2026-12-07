@@ -15,6 +15,10 @@ const SSL_ERROR_SSL: c_int = 1;
 const SSL_ERROR_SYSCALL: c_int = 5;
 const SSL_ERROR_ZERO_RETURN: c_int = 6;
 const SSL_R_UNEXPECTED_EOF_WHILE_READING: c_ulong = 294;
+const ERR_LIB_SSL: c_ulong = 20;
+const ERR_LIB_SHIFT: u32 = 23;
+const ERR_LIB_MASK: c_ulong = 0xFF;
+const ERR_SYSTEM_FLAG: c_ulong = 0x8000_0000;
 const ERR_REASON_MASK: c_ulong = 0x7F_FFFF;
 const X509_V_OK: c_long = 0;
 
@@ -170,9 +174,18 @@ pub mod safe {
             if sni != 1 || unsafe { SSL_set1_host(p, host.as_ptr()) } != 1 {
                 return Err(io::Error::other(take_error()));
             }
+            // SAFETY: clear any stale thread-local error before SSL_connect.
+            unsafe { ERR_clear_error() };
             // SAFETY: the connection is live; the socket is blocking.
             if unsafe { SSL_connect(p) } != 1 {
-                let why = stream.verify_error().unwrap_or_else(take_error);
+                let why = match stream.verify_error() {
+                    Some(v) => {
+                        // SAFETY: clear any queued handshake error after reading verify_result.
+                        unsafe { ERR_clear_error() };
+                        v
+                    }
+                    None => take_error(),
+                };
                 return Err(io::Error::other(format!("TLS handshake failed: {why}")));
             }
             Ok(stream)
@@ -191,10 +204,14 @@ pub mod safe {
 
     impl Drop for Stream {
         fn drop(&mut self) {
-            // SAFETY: a best-effort close_notify, then the SSL is freed once,
-            // before the socket field closes the descriptor.
+            // SAFETY: a best-effort close_notify, then clear any queued error
+            // and free the SSL once, before the socket field closes the fd.
             unsafe {
                 SSL_shutdown(self.ssl.as_ptr());
+            }
+            // SAFETY: clears the calling thread's error queue.
+            unsafe {
+                ERR_clear_error();
             }
             // SAFETY: as above.
             unsafe { SSL_free(self.ssl.as_ptr()) };
@@ -224,7 +241,12 @@ pub mod safe {
 
     impl io::Read for Stream {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
             let n = c_int::try_from(buf.len()).unwrap_or(c_int::MAX);
+            // SAFETY: clear any stale thread-local error before SSL_read.
+            unsafe { ERR_clear_error() };
             // SAFETY: `buf` is writable for at least `n` bytes.
             let rc = unsafe { SSL_read(self.ssl.as_ptr(), buf.as_mut_ptr().cast(), n) };
             if rc > 0 {
@@ -233,13 +255,17 @@ pub mod safe {
             // SAFETY: the connection is live and `rc` came from it.
             let code = unsafe { SSL_get_error(self.ssl.as_ptr(), rc) };
             // SAFETY: reads the calling thread's error queue.
-            let reason = unsafe { ERR_peek_error() } & ERR_REASON_MASK;
+            let err = unsafe { ERR_peek_error() };
+            let is_unexpected_eof = err & ERR_SYSTEM_FLAG == 0
+                && ((err >> ERR_LIB_SHIFT) & ERR_LIB_MASK) == ERR_LIB_SSL
+                && (err & ERR_REASON_MASK) == SSL_R_UNEXPECTED_EOF_WHILE_READING;
             match code {
                 SSL_ERROR_ZERO_RETURN => Ok(0),
                 SSL_ERROR_SYSCALL if rc == 0 => Ok(0),
+                SSL_ERROR_SYSCALL if err == 0 => Err(io::Error::last_os_error()),
                 // A peer that closes without close_notify: the end of the
                 // body is framed by Content-Length, so this is just EOF.
-                SSL_ERROR_SSL if reason == SSL_R_UNEXPECTED_EOF_WHILE_READING => {
+                SSL_ERROR_SSL if is_unexpected_eof => {
                     let _ = take_error();
                     Ok(0)
                 }
@@ -254,12 +280,22 @@ pub mod safe {
                 return Ok(0);
             }
             let n = c_int::try_from(buf.len()).unwrap_or(c_int::MAX);
+            // SAFETY: clear any stale thread-local error before SSL_write.
+            unsafe { ERR_clear_error() };
             // SAFETY: `buf` is readable for at least `n` bytes.
             let rc = unsafe { SSL_write(self.ssl.as_ptr(), buf.as_ptr().cast(), n) };
             if rc > 0 {
                 Ok(usize::try_from(rc).unwrap_or(0))
             } else {
-                Err(io::Error::other(take_error()))
+                // SAFETY: the connection is live and `rc` came from it.
+                let code = unsafe { SSL_get_error(self.ssl.as_ptr(), rc) };
+                // SAFETY: reads the calling thread's error queue.
+                let err = unsafe { ERR_peek_error() };
+                if code == SSL_ERROR_SYSCALL && err == 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Err(io::Error::other(take_error()))
+                }
             }
         }
 

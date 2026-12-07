@@ -196,6 +196,10 @@ pub struct Namespace {
     /// snapshots and journals rebuild it, and comparing a live state with a
     /// rebuilt one shows any drift.
     stored: u64,
+    /// Highest `changed` / `removed` sequence number in this namespace,
+    /// rebuilt on load so `changes()` can return empty in O(1) when another
+    /// user's commits advance the global sequence number.
+    last_change_seq: u64,
 }
 
 /// One entry of the change feed.
@@ -361,6 +365,9 @@ impl Namespace {
     /// changes (a moved directory changes many paths at once). The `bool`
     /// says more remain; continue from the last change's `seq`.
     pub fn changes(&self, since: u64, limit: usize) -> (Vec<Change>, bool) {
+        if since >= self.last_change_seq {
+            return (Vec::new(), false);
+        }
         // Only what the page keeps is sorted and copied.
         let mut all: Vec<(u64, &String, Option<&Node>)> = Vec::new();
         for (path, entry) in &self.entries {
@@ -405,20 +412,30 @@ impl Namespace {
 
     /// [`Namespace::stored_bytes`], added up from everything in the drive.
     pub fn counted_bytes(&self) -> u64 {
-        let live: u64 = self.entries.values().map(|e| e.node.stored_bytes()).sum();
-        let trashed: u64 =
-            self.trash.values().flat_map(|t| t.entries.iter()).map(|(_, n)| n.stored_bytes()).sum();
+        let live: u64 =
+            self.entries.values().map(|e| e.node.stored_bytes()).fold(0_u64, u64::saturating_add);
+        let trashed: u64 = self
+            .trash
+            .values()
+            .flat_map(|t| t.entries.iter())
+            .map(|(_, n)| n.stored_bytes())
+            .fold(0_u64, u64::saturating_add);
         live.saturating_add(trashed)
     }
 
     /// The last record to change anything at or beneath `path`.
     pub fn last_change(&self, path: &str) -> u64 {
+        if path.is_empty() {
+            return self.last_change_seq;
+        }
         let live = self.subtree(path).map(|(_, e)| e.changed).max().unwrap_or(0);
+        let (lo, hi) = below(path);
         let gone = self
             .removed
-            .iter()
-            .filter(|(p, _)| pathname::is_within(p, path))
-            .map(|(_, seq)| *seq)
+            .get(path)
+            .into_iter()
+            .chain(self.removed.range(lo..hi).map(|(_, seq)| seq))
+            .copied()
             .max()
             .unwrap_or(0);
         live.max(gone)
@@ -491,6 +508,7 @@ impl Namespace {
     fn insert(&mut self, path: String, node: Node, seq: u64) {
         self.removed.remove(&path);
         self.entries.insert(path, Entry { node, changed: seq });
+        self.last_change_seq = self.last_change_seq.max(seq);
     }
 
     /// Removes `path` and everything beneath it, returning them relative to
@@ -503,6 +521,7 @@ impl Namespace {
                 let rel =
                     if key == path { String::new() } else { key[path.len() + 1..].to_owned() };
                 self.removed.insert(key, seq);
+                self.last_change_seq = self.last_change_seq.max(seq);
                 out.push((rel, entry.node));
             }
         }
@@ -563,6 +582,11 @@ impl State {
                     return Err(bad("cannot move a directory into itself"));
                 }
                 ns.check_free(to)?;
+                for (p, _) in ns.subtree(from) {
+                    if let Some(dest) = pathname::rebase(p, from, to) {
+                        target(&dest)?;
+                    }
+                }
             }
             Op::Copy { from, to, .. } => {
                 target(from)?;
@@ -580,10 +604,15 @@ impl State {
                 }
             }
             Op::Restore { trash_id, to, .. } => {
-                if !ns.trash.contains_key(trash_id) {
+                let Some(item) = ns.trash.get(trash_id) else {
                     return Err(bad("no such trash item"));
-                }
+                };
                 ns.check_free(to)?;
+                for (rel, _) in &item.entries {
+                    if !rel.is_empty() {
+                        target(&pathname::join(to, rel))?;
+                    }
+                }
             }
             Op::Purge { trash_id, .. } => {
                 if !ns.trash.contains_key(trash_id) {
@@ -654,6 +683,7 @@ impl State {
                     Some(Entry { node: Node::File { versions, .. }, changed }) => {
                         versions.push(version);
                         *changed = seq;
+                        ns.last_change_seq = ns.last_change_seq.max(seq);
                     }
                     _ => ns.insert(
                         path.clone(),
@@ -713,7 +743,11 @@ impl State {
             Op::Purge { user, trash_id } => {
                 let ns = self.users.entry(user.clone()).or_default();
                 if let Some(item) = ns.trash.remove(trash_id) {
-                    let freed: u64 = item.entries.iter().map(|(_, n)| n.stored_bytes()).sum();
+                    let freed: u64 = item
+                        .entries
+                        .iter()
+                        .map(|(_, n)| n.stored_bytes())
+                        .fold(0_u64, u64::saturating_add);
                     ns.stored = ns.stored.saturating_sub(freed);
                 }
             }
@@ -741,11 +775,14 @@ impl State {
                 if let Some(Entry { node: Node::File { versions, .. }, changed }) =
                     ns.entries.get_mut(path)
                 {
-                    let before: u64 = versions.iter().map(|v| v.size).sum();
+                    let before: u64 =
+                        versions.iter().map(|v| v.size).fold(0_u64, u64::saturating_add);
                     versions.retain(|v| v.id != *version_id);
-                    let after: u64 = versions.iter().map(|v| v.size).sum();
+                    let after: u64 =
+                        versions.iter().map(|v| v.size).fold(0_u64, u64::saturating_add);
                     *changed = seq;
-                    ns.stored = ns.stored.saturating_sub(before - after);
+                    ns.last_change_seq = ns.last_change_seq.max(seq);
+                    ns.stored = ns.stored.saturating_sub(before.saturating_sub(after));
                 }
             }
         }
@@ -1046,6 +1083,13 @@ impl State {
                 ns.devices.insert(id, Device { id, name, token_hash, created_ms, access });
             }
             ns.stored = ns.counted_bytes();
+            ns.last_change_seq = ns
+                .entries
+                .values()
+                .map(|e| e.changed)
+                .chain(ns.removed.values().copied())
+                .max()
+                .unwrap_or(0);
             state.users.insert(user, ns);
         }
         d.end()?;

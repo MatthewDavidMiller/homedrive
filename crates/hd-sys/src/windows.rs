@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 
 type Handle = *mut c_void;
 const INVALID_HANDLE_VALUE: Handle = -1_isize as Handle;
-const WAIT_OBJECT_0: u32 = 0;
-const WAIT_WOKEN: u32 = 1;
+const WAIT_WOKEN: u32 = 0;
+const WAIT_CHANGED: u32 = 1;
 const WAIT_TIMEOUT: u32 = 0x102;
 const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x1;
 const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x2;
@@ -54,7 +54,7 @@ unsafe extern "system" {
         template: Handle,
     ) -> Handle;
     fn CloseHandle(handle: Handle) -> i32;
-    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetProcAddress(module: Handle, name: *const std::ffi::c_char) -> *mut c_void;
     fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
     fn FreeConsole() -> i32;
@@ -163,14 +163,16 @@ const FILE_STAT_BASIC_BY_NAME_INFO: i32 = 3;
 type InformationByName = unsafe extern "system" fn(*const u16, i32, *mut c_void, u32) -> i32;
 
 /// `GetFileInformationByName`, on versions of Windows that have it (Windows
-/// 11 24H2 and later). Looked up, so the program still starts on the others.
+/// 11 24H2 and later). Looked up from the already-loaded `kernelbase.dll`
+/// (avoiding DLL search-order hijacking), so the program still starts on
+/// earlier Windows versions.
 fn information_by_name() -> Option<InformationByName> {
     static CALL: OnceLock<Option<InformationByName>> = OnceLock::new();
     *CALL.get_or_init(|| {
-        let library: Vec<u16> = "api-ms-win-core-file-l2-1-4.dll\0".encode_utf16().collect();
-        // SAFETY: `library` is NUL-terminated. The library stays loaded for
-        // as long as the program runs: nothing frees it.
-        let module = unsafe { LoadLibraryW(library.as_ptr()) };
+        let library: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
+        // SAFETY: `library` is NUL-terminated. `kernelbase.dll` stays loaded
+        // for the life of every Win32 process.
+        let module = unsafe { GetModuleHandleW(library.as_ptr()) };
         if module.is_null() {
             return None;
         }
@@ -306,6 +308,7 @@ pub fn alternate_streams(path: &Path) -> io::Result<Vec<String>> {
         };
     }
     let mut out = Vec::new();
+    let mut err: Option<io::Error> = None;
     loop {
         let len = data.name.iter().position(|c| *c == 0).unwrap_or(data.name.len());
         let full = String::from_utf16_lossy(&data.name[..len]);
@@ -316,21 +319,24 @@ pub fn alternate_streams(path: &Path) -> io::Result<Vec<String>> {
         }
         // SAFETY: `handle` is the open search; `data` is writable.
         if unsafe { FindNextStreamW(handle, &raw mut data) } == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_HANDLE_EOF) {
+                err = Some(e);
+            }
             break;
         }
     }
     // SAFETY: `handle` is the open search, closed once.
     unsafe { FindClose(handle) };
+    if let Some(e) = err {
+        return Err(e);
+    }
     Ok(out)
 }
 
 /// Flushes the rename to disk before returning; without
 /// `MOVEFILE_REPLACE_EXISTING`, an existing target makes it fail.
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-fn wide(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-}
 
 /// `path` for a call that takes a file's path, which fails past 260
 /// characters without the `\\?\` prefix. std adds it to its own calls.
@@ -406,7 +412,7 @@ pub fn leave_own_console(log: &Path) {
     let mut list = [0_u32; 2];
     // SAFETY: `list` is writable for the two entries given.
     let processes = unsafe { GetConsoleProcessList(list.as_mut_ptr(), 2) };
-    if processes > 1 {
+    if processes != 1 {
         return;
     }
     // SAFETY: takes no arguments; failure only leaves the window open.
@@ -446,7 +452,7 @@ pub struct FsSpace {
 }
 
 pub fn fs_space(path: &Path) -> io::Result<FsSpace> {
-    let w = wide(path);
+    let w = wide_long(path);
     let (mut avail, mut total, mut free) = (0_u64, 0_u64, 0_u64);
     // SAFETY: `w` is NUL-terminated and the three outputs are writable.
     if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &raw mut avail, &raw mut total, &raw mut free) }
@@ -474,7 +480,7 @@ impl Drop for ChangeNotification {
 
 impl ChangeNotification {
     pub fn new(dir: &Path) -> io::Result<Self> {
-        let w = wide(dir);
+        let w = wide_long(dir);
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_SIZE
@@ -490,17 +496,18 @@ impl ChangeNotification {
     /// Waits up to `ms`, or until `wake` is set; true if something under
     /// the tree changed.
     pub fn wait(&mut self, ms: u32, wake: &WakeEvent) -> io::Result<bool> {
-        let handles = [self.0, wake.0];
+        // Put `wake` first so shutdown always wins under steady FS activity.
+        let handles = [wake.0, self.0];
         // SAFETY: both handles are live, and the count says how many.
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) } {
-            WAIT_OBJECT_0 => {
+            WAIT_WOKEN | WAIT_TIMEOUT => Ok(false),
+            WAIT_CHANGED => {
                 // SAFETY: the handle is live; re-arms it for the next change.
                 if unsafe { FindNextChangeNotification(self.0) } == 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(true)
             }
-            WAIT_WOKEN | WAIT_TIMEOUT => Ok(false),
             _ => Err(io::Error::last_os_error()),
         }
     }

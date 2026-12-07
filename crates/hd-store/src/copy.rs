@@ -85,7 +85,11 @@ fn sorted_names(dir: &Path) -> Result<Vec<String>> {
                 }
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
         Err(e) => return Err(e.into()),
     }
     names.sort();
@@ -119,7 +123,15 @@ impl Store {
     pub fn copy_objects(&self, after: &str, limit: usize) -> Result<(Vec<String>, bool)> {
         let mut out = Vec::new();
         for top in ["chunks", "manifests"] {
+            let top_prefix = format!("{top}/");
+            if after > top_prefix.as_str() && !after.starts_with(&top_prefix) {
+                continue;
+            }
             for a in sorted_names(&self.root().join(top))? {
+                let a_prefix = format!("{top}/{a}/");
+                if after > a_prefix.as_str() && !after.starts_with(&a_prefix) {
+                    continue;
+                }
                 for b in sorted_names(&self.root().join(top).join(&a))? {
                     let prefix = format!("{top}/{a}/{b}/");
                     // Everything in this folder sorts before `after`.

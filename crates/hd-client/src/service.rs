@@ -51,7 +51,11 @@ struct Running {
 pub struct Service {
     notifier: Arc<Mutex<Notifier>>,
     report: Reporter,
-    running: Mutex<BTreeMap<PathBuf, Running>>,
+    running: Arc<Mutex<BTreeMap<PathBuf, Running>>>,
+    /// Serializes folder start with state-directory removal so an exiting
+    /// thread from a removed folder can never delete a re-added folder's
+    /// live state directory.
+    state_lock: Arc<Mutex<()>>,
     health: Mutex<Option<(Arc<AtomicBool>, Thread)>>,
     /// Which folders' last round left something for the user.
     attention: Arc<Mutex<BTreeMap<PathBuf, bool>>>,
@@ -66,7 +70,8 @@ impl Service {
         Self {
             notifier: Arc::new(Mutex::new(Notifier::desktop())),
             report,
-            running: Mutex::new(BTreeMap::new()),
+            running: Arc::new(Mutex::new(BTreeMap::new())),
+            state_lock: Arc::new(Mutex::new(())),
             health: Mutex::new(None),
             attention: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -152,9 +157,13 @@ impl Service {
         if let Some(watcher) = watcher {
             engine.set_watcher(watcher);
         }
+        let _state_guard = self.state_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let progress = engine.progress();
         let notifier = Arc::clone(&self.notifier);
         let attention = Arc::clone(&self.attention);
+        let running_map = Arc::clone(&self.running);
+        let state_lock = Arc::clone(&self.state_lock);
+        let local_key = f.local.clone();
         let report = self.report;
         let (stop, forget) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (stopping, forgetting) = (Arc::clone(&stop), Arc::clone(&forget));
@@ -163,10 +172,15 @@ impl Service {
             .stack_size(1024 * 1024)
             .spawn(move || {
                 run_folder(engine, &notifier, &attention, report, &stopping);
-                if forgetting.load(Ordering::Acquire)
-                    && let Err(e) = trash::remove_folder_state(&state_dir)
-                {
-                    crate::say!("homedrive: could not clear a folder's sync state: {e}");
+                if forgetting.load(Ordering::Acquire) {
+                    let _g = state_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let readded = running_map
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains_key(&local_key);
+                    if !readded && let Err(e) = trash::remove_folder_state(&state_dir) {
+                        crate::say!("homedrive: could not clear a folder's sync state: {e}");
+                    }
                 }
             })
             .map_err(|e| Error::new(format!("cannot start a folder thread: {e}")))?;
@@ -186,7 +200,24 @@ impl Service {
     pub fn stop_folder(&self, local: &Path) -> bool {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(local);
         self.attention.lock().unwrap_or_else(PoisonError::into_inner).remove(local);
-        let Some(running) = running else { return true };
+        let Some(running) = running else {
+            // Folder was not running (failed to start or already stopped):
+            // still clear its sync state so re-adding it never reuses stale state.
+            let _g = self.state_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.running.lock().unwrap_or_else(PoisonError::into_inner).contains_key(local)
+                && let Ok(state_dir) = config::state_dir_for(local)
+                && state_dir.exists()
+            {
+                let lock_path = state_dir.join(crate::control::LOCK);
+                if let Ok(Some(lock)) = hd_common::fsio::lock_exclusive(&lock_path) {
+                    drop(lock);
+                    if let Err(e) = trash::remove_folder_state(&state_dir) {
+                        crate::say!("homedrive: could not clear a folder's sync state: {e}");
+                    }
+                }
+            }
+            return true;
+        };
         running.forget.store(true, Ordering::Release);
         running.stop.store(true, Ordering::Release);
         if let Some(waker) = &running.waker {
@@ -223,10 +254,12 @@ fn run_folder(
             Ok(r) => report(&local, r),
             Err(err) => crate::say!("{}: {err}", local.display()),
         }
-        attention
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(local.clone(), result.as_ref().map_or(true, needs_user));
+        if !stop.load(Ordering::Acquire) {
+            attention
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(local.clone(), result.as_ref().map_or(true, needs_user));
+        }
         notifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

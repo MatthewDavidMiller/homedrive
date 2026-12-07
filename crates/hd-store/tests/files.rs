@@ -812,3 +812,66 @@ fn threads_make_no_difference_to_what_a_check_reports() {
     drop(store);
     remove(&dir);
 }
+
+#[test]
+fn long_device_names_do_not_hang_on_repeated_conflicts() {
+    let (dir, store) = open("long-device-conflict");
+    let dev = "a".repeat(48);
+    let c1 = write(&store, "doc.txt", Base::Absent, b"one", &dev);
+    let c2 = write(&store, "doc.txt", Base::Absent, b"two", &dev);
+    let c3 = write(&store, "doc.txt", Base::Absent, b"three", &dev);
+    let c4 = write(&store, "doc.txt", Base::Absent, b"four", &dev);
+    assert!(!c1.conflict && c2.conflict && c3.conflict && c4.conflict);
+    let names: std::collections::BTreeSet<_> = [&c1.path, &c2.path, &c3.path, &c4.path].into();
+    assert_eq!(names.len(), 4);
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn move_refuses_descendants_past_depth_limit() {
+    let (dir, store) = open("move-depth");
+    let deep_a = (0..40).map(|i| format!("a{i}")).collect::<Vec<_>>().join("/");
+    let deep_b = (0..30).map(|i| format!("b{i}")).collect::<Vec<_>>().join("/");
+    write(&store, &format!("{deep_a}/f.txt"), Base::Absent, b"deep", "pc");
+    store.commit(&Op::Mkdir { user: "alice".into(), path: deep_b.clone() }).unwrap();
+    let err = store
+        .commit(&Op::Move { user: "alice".into(), from: "a0".into(), to: format!("{deep_b}/a0") })
+        .unwrap_err();
+    assert!(err.message().contains("deep"), "{err}");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
+fn rewind_reverts_live_files_when_a_trashed_folder_with_the_same_name_is_restored_beside_it() {
+    let (dir, store) = open("rewind-sibling-folder");
+    let put = |path: &str, data: &[u8], at: i64| {
+        let p = Provenance {
+            device: "pc".into(),
+            mtime_ms: at,
+            origin: Origin::Upload,
+            created_ms: Some(at),
+            executable: None,
+        };
+        store.write_file("alice", path, Base::Any, data, 1 << 20, &p).unwrap()
+    };
+    put("sub/old.txt", b"old", 1_000);
+    // Trash `sub`, then recreate `sub/live.txt` before `at_ms = 5_000`.
+    store
+        .commit(&Op::Trash { user: "alice".into(), path: "sub".into(), deleted_ms: 6_000 })
+        .unwrap();
+    put("sub/live.txt", b"good", 4_000);
+    // After `at_ms = 5_000`, `sub/live.txt` is overwritten (e.g. ransomware).
+    put("sub/live.txt", b"encrypted", 7_000);
+    let r = store.rewind("alice", "", 5_000, true).unwrap();
+    assert!(r.skipped.is_empty(), "nothing skipped: {r:?}");
+    let v = store.read(|st| {
+        st.user("alice").unwrap().get("sub/live.txt").unwrap().node.current().unwrap().manifest
+    });
+    let mut got = Vec::new();
+    std::io::Read::read_to_end(&mut store.open_content(&v).unwrap(), &mut got).unwrap();
+    assert_eq!(got, b"good");
+    drop(store);
+    remove(&dir);
+}

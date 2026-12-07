@@ -132,7 +132,7 @@ pub fn problems(data_dir: &Path, now_ms: i64) -> Vec<String> {
                 o.message
             ));
         } else if let (Some(ok), Some(stale)) = (o.ok_ms, stale_after_ms(&kind))
-            && now_ms - ok > stale
+            && now_ms.saturating_sub(ok) > stale
         {
             out.push(format!("the {kind} backup has not succeeded since {}", when(ok)));
         }

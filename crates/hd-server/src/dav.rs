@@ -479,8 +479,9 @@ impl App {
                 Err(e) => return self.op_error(&e),
             }
         }
+        let shallow = copy && req.header("depth").is_some_and(|d| d.trim() == "0");
         let result = if copy {
-            self.copy_tree(user, from, &to, now)
+            self.copy_tree(user, from, &to, now, shallow)
         } else {
             self.store
                 .commit(&Op::Move { user: user.to_owned(), from: from.to_owned(), to: to.clone() })
@@ -489,23 +490,47 @@ impl App {
         match result {
             Ok(()) => Response::empty(if replaced { 204 } else { 201 }),
             Err(e) => {
-                // Put back what was replaced, if nothing took its place.
-                if let Some(id) = trashed
-                    && !self.exists(user, &to)
-                {
-                    let _ =
-                        self.store.commit(&Op::Restore { user: user.to_owned(), trash_id: id, to });
+                // Put back what was replaced. If a partial copy already created
+                // something at `to`, move that partial tree to trash first so
+                // the original can return to its place.
+                if let Some(id) = trashed {
+                    if self.exists(user, &to) {
+                        let _ = self.store.commit(&Op::Trash {
+                            user: user.to_owned(),
+                            path: to.clone(),
+                            deleted_ms: now,
+                        });
+                    }
+                    if !self.exists(user, &to) {
+                        let _ = self.store.commit(&Op::Restore {
+                            user: user.to_owned(),
+                            trash_id: id,
+                            to,
+                        });
+                    }
                 }
                 self.op_error(&e)
             }
         }
     }
 
-    /// Copies a file, or a directory tree file by file.
-    fn copy_tree(&self, user: &str, from: &str, to: &str, now: i64) -> hd_common::Result<()> {
+    /// Copies a file, or a directory tree file by file (or only the folder
+    /// itself when `shallow` is true, per RFC 4918 Depth: 0).
+    fn copy_tree(
+        &self,
+        user: &str,
+        from: &str,
+        to: &str,
+        now: i64,
+        shallow: bool,
+    ) -> hd_common::Result<()> {
         let items: Vec<(String, bool)> = self.store.read(|st| {
             st.user(user).map_or_else(Vec::new, |ns| {
-                ns.subtree(from).map(|(p, e)| (p.clone(), e.node.is_dir())).collect()
+                if shallow {
+                    ns.get(from).map_or_else(Vec::new, |e| vec![(from.to_owned(), e.node.is_dir())])
+                } else {
+                    ns.subtree(from).map(|(p, e)| (p.clone(), e.node.is_dir())).collect()
+                }
             })
         });
         for (path, dir) in items {

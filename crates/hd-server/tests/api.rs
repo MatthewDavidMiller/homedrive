@@ -607,6 +607,11 @@ fn deletes_based_on_a_stale_view_are_refused() {
     );
     assert_eq!(r.status, 200);
     assert_eq!(trash(r#"{"path":"empty","if_empty":true}"#).status, 200);
+    // A file that took an empty folder's name is not deleted as an empty folder.
+    upload(s.addr, &t, "was-dir", BaseSpec::Absent, b"file now");
+    assert_eq!(trash(r#"{"path":"was-dir","if_empty":true}"#).status, 412);
+    let r = request(s.addr, "GET", "/api/v1/file?path=was-dir", &[("Authorization", &auth)], b"");
+    assert_eq!(r.body, b"file now");
     // Malformed preconditions are refused, not ignored.
     assert_eq!(trash(r#"{"path":"dir","version":"x"}"#).status, 400);
     assert_eq!(trash(r#"{"path":"dir","if_empty":1}"#).status, 400);

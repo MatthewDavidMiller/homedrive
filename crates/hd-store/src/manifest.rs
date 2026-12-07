@@ -25,6 +25,9 @@ const MAGIC: &[u8; 4] = b"HDM1";
 const DIRECT: u8 = 1;
 const INDIRECT: u8 = 2;
 const ENTRY: usize = 32 + 4;
+/// Upper bound on an assembled indirect manifest's byte length (64 MiB,
+/// enough for ~1.8 million chunks / ~1.8 TiB at 1 MiB average chunk size).
+const MAX_INDIRECT_LIST: usize = 64 * 1024 * 1024;
 
 /// One file's content: its chunks in order, its size, and its hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,28 +88,44 @@ impl Manifest {
     /// Stores the manifest (and, for a very large file, the chunks of its
     /// list) and returns its ID.
     pub fn store(&self, objects: &Objects) -> Result<ObjectId> {
-        self.store_split(objects, MAX_OBJECT)
+        self.store_split_with_parts(objects, MAX_OBJECT).map(|(id, _)| id)
+    }
+
+    /// As [`Manifest::store`], also returning the chunk IDs of any indirect
+    /// manifest list parts so the caller can protect them from GC.
+    pub(crate) fn store_with_parts(&self, objects: &Objects) -> Result<(ObjectId, Vec<ObjectId>)> {
+        self.store_split_with_parts(objects, MAX_OBJECT)
     }
 
     /// As [`Manifest::store`], going indirect above `max_direct` bytes.
     /// Tests use a small limit to exercise indirect manifests.
     #[doc(hidden)]
     pub fn store_split(&self, objects: &Objects, max_direct: usize) -> Result<ObjectId> {
+        self.store_split_with_parts(objects, max_direct).map(|(id, _)| id)
+    }
+
+    fn store_split_with_parts(
+        &self,
+        objects: &Objects,
+        max_direct: usize,
+    ) -> Result<(ObjectId, Vec<ObjectId>)> {
         self.validate()?;
         let direct = encode(DIRECT, self.size, &self.sha256, &self.chunks);
         if direct.len() <= max_direct.min(MAX_OBJECT) {
-            return Ok(objects.put(Kind::Manifest, &direct)?.0);
+            return Ok((objects.put(Kind::Manifest, &direct)?.0, Vec::new()));
         }
         let mut parts = Vec::new();
+        let mut part_ids = Vec::new();
         for piece in direct.chunks(max_direct.clamp(1, MAX_CHUNK)) {
             let (id, _) = objects.put(Kind::Chunk, piece)?;
             parts.push((id, u32::try_from(piece.len()).map_err(|_| Error::new("overflow"))?));
+            part_ids.push(id);
         }
         let indirect = encode(INDIRECT, self.size, &self.sha256, &parts);
         if indirect.len() > MAX_OBJECT {
             return Err(Error::new("file is too large for a manifest"));
         }
-        Ok(objects.put(Kind::Manifest, &indirect)?.0)
+        Ok((objects.put(Kind::Manifest, &indirect)?.0, part_ids))
     }
 
     /// Loads and checks a manifest. Every object read on the way is
@@ -137,6 +156,9 @@ impl Manifest {
                 let piece = fetch(Kind::Chunk, part)?;
                 if piece.len() != *len as usize {
                     return Err(Error::new("manifest part has the wrong length"));
+                }
+                if list.len().saturating_add(piece.len()) > MAX_INDIRECT_LIST {
+                    return Err(Error::new("indirect manifest exceeds size limit"));
                 }
                 list.extend_from_slice(&piece);
             }
@@ -186,11 +208,42 @@ impl Manifest {
     /// The objects a manifest keeps alive besides itself: its chunks and,
     /// if indirect, the chunks holding its list.
     pub fn objects_used(objects: &Objects, id: &ObjectId) -> Result<Vec<ObjectId>> {
-        let bytes = objects.get(Kind::Manifest, id)?;
+        Self::objects_used_with(id, |kind, id| objects.get(kind, id))
+    }
+
+    /// As [`Manifest::objects_used`], without moving corrupt objects: for dry runs.
+    pub(crate) fn objects_used_readonly(objects: &Objects, id: &ObjectId) -> Result<Vec<ObjectId>> {
+        Self::objects_used_with(id, |kind, id| match objects.peek(kind, id)? {
+            Ok(data) => Ok(data),
+            Err(health) => Err(Error::new(format!("{} {id}: {health:?}", kind.name()))),
+        })
+    }
+
+    fn objects_used_with(
+        id: &ObjectId,
+        fetch: impl Fn(Kind, &ObjectId) -> Result<Vec<u8>>,
+    ) -> Result<Vec<ObjectId>> {
+        let bytes = fetch(Kind::Manifest, id)?;
         let (kind, top) = decode(&bytes)?;
         let mut out: Vec<ObjectId> = top.chunks.iter().map(|(c, _)| *c).collect();
         if kind == INDIRECT {
-            out.extend(Self::load(objects, id)?.chunks.iter().map(|(c, _)| *c));
+            let mut list = Vec::new();
+            for (part, len) in &top.chunks {
+                let piece = fetch(Kind::Chunk, part)?;
+                if piece.len() != *len as usize {
+                    return Err(Error::new("manifest part has the wrong length"));
+                }
+                if list.len().saturating_add(piece.len()) > MAX_INDIRECT_LIST {
+                    return Err(Error::new("indirect manifest exceeds size limit"));
+                }
+                list.extend_from_slice(&piece);
+            }
+            let (inner_kind, inner) = decode(&list)?;
+            if inner_kind != DIRECT || inner.size != top.size || inner.sha256 != top.sha256 {
+                return Err(Error::new("indirect manifest does not match its parts"));
+            }
+            inner.validate()?;
+            out.extend(inner.chunks.iter().map(|(c, _)| *c));
         }
         Ok(out)
     }

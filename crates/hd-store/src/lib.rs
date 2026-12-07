@@ -361,6 +361,27 @@ impl Store {
     pub fn objects(&self) -> &Objects {
         &self.objects
     }
+
+    /// Inhibits GC Stage 1 object moves for the lifetime of the returned
+    /// guard, so a store copy reading objects after `copy_meta()` sees every
+    /// object that metadata snapshot references.
+    pub fn pin_for_copy(&self) -> CopyPin<'_> {
+        self.gc.copy_pins.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        CopyPin { store: self }
+    }
+}
+
+/// Keeps GC Stage 1 from moving objects out of `chunks/`/`manifests/` while a
+/// store backup copy is in progress.
+#[derive(Debug)]
+pub struct CopyPin<'a> {
+    store: &'a Store,
+}
+
+impl Drop for CopyPin<'_> {
+    fn drop(&mut self) {
+        self.store.gc.copy_pins.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Whether `root` holds a store: for `init` to explain itself before

@@ -261,6 +261,18 @@ pub struct Throttle {
     failures: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
 }
 
+/// Canonicalizes IPv6 addresses to their `/64` prefix so rotating interface
+/// IDs inside one residential allocation cannot bypass or fill the throttle.
+fn throttle_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => {
+            let hi = u128::from(v6) & 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000;
+            IpAddr::V6(std::net::Ipv6Addr::from(hi))
+        }
+    }
+}
+
 impl Throttle {
     pub fn new(limit: usize, window: Duration) -> Self {
         Self { limit, window, failures: Mutex::new(HashMap::new()) }
@@ -268,9 +280,10 @@ impl Throttle {
 
     /// Whether `ip` is refused for now.
     pub fn blocked(&self, ip: IpAddr) -> bool {
+        let key = throttle_key(ip);
         let mut map = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let Some(q) = map.get_mut(&ip) else { return false };
+        let Some(q) = map.get_mut(&key) else { return false };
         while q.front().is_some_and(|t| now.duration_since(*t) > self.window) {
             q.pop_front();
         }
@@ -278,16 +291,20 @@ impl Throttle {
     }
 
     pub fn fail(&self, ip: IpAddr) {
+        let key = throttle_key(ip);
         let mut map = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        if map.len() >= MAX_TRACKED_CLIENTS && !map.contains_key(&ip) {
+        if map.len() >= MAX_TRACKED_CLIENTS && !map.contains_key(&key) {
             let window = self.window;
             map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) <= window));
-            if map.len() >= MAX_TRACKED_CLIENTS {
-                return;
+            if map.len() >= MAX_TRACKED_CLIENTS
+                && let Some(oldest) =
+                    map.iter().min_by_key(|(_, q)| q.back().copied()).map(|(k, _)| *k)
+            {
+                map.remove(&oldest);
             }
         }
-        let q = map.entry(ip).or_default();
+        let q = map.entry(key).or_default();
         q.push_back(now);
         while q.len() > self.limit {
             q.pop_front();

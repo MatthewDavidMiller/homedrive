@@ -84,8 +84,8 @@ pub fn compare(
             if then.is_empty() || sample {
                 continue; // made after the backup, or not in the sample
             }
-            // There by path, or by content (moved or renamed since).
-            let present = by_path.contains_key(path.as_str())
+            // There by path (with matching content), or by content (moved or renamed since).
+            let present = by_path.get(path.as_str()).is_some_and(|sha| then.contains(&sha))
                 || then.iter().any(|sha| in_backup.contains(*sha));
             if !present && report.missing.len() < LISTED {
                 report.missing.push(path.clone());

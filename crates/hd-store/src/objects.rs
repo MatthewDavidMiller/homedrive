@@ -303,9 +303,9 @@ impl Objects {
         // The time says when; the random suffix keeps two quarantines of the
         // same object within one millisecond from colliding.
         let to = self.quarantine.join(format!(
-            "{}-{id}-{}-{}",
+            "{}-{id}-{:016}-{}",
             kind.name(),
-            timefmt::now_ms(),
+            timefmt::unix_ms(),
             hd_common::rand::random_hex(4)?
         ));
         fsio::move_new_durable(&from, &to)?;
@@ -331,15 +331,33 @@ impl Objects {
         kind: Kind,
         mut f: impl FnMut(ObjectId, &Path, &fs::Metadata) -> Result<()>,
     ) -> Result<()> {
+        self.for_each_while(kind, |id, path, meta| {
+            f(id, path, meta)?;
+            Ok(true)
+        })
+    }
+
+    /// As [`Objects::for_each`], stopping early when `f` returns `Ok(false)`.
+    pub(crate) fn for_each_while(
+        &self,
+        kind: Kind,
+        mut f: impl FnMut(ObjectId, &Path, &fs::Metadata) -> Result<bool>,
+    ) -> Result<()> {
         let top = self.root.join(kind.dir());
         for a in sorted_dir(&top)? {
             for b in sorted_dir(&a)? {
                 for path in sorted_dir(&b)? {
-                    let meta = fs::symlink_metadata(&path)?;
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     match ObjectId::parse(name) {
                         Some(id) if meta.file_type().is_file() && self.path(kind, &id) == path => {
-                            f(id, &path, &meta)?;
+                            if !f(id, &path, &meta)? {
+                                return Ok(());
+                            }
                         }
                         _ => eprintln!("hd-store: ignoring stray {}", path.display()),
                     }
@@ -366,12 +384,23 @@ pub(crate) fn read_verified_at(path: &Path, kind: Kind, id: &ObjectId) -> Result
     if read_faults::fail(path) {
         return Err(Error::new("injected read error"));
     }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Outcome::Missing),
-        Err(e) => return Err(e.into()),
-    };
     let corrupt = |why: &str| Ok(Outcome::Corrupt(why.to_owned()));
+    let mut file = match fsio::open_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Outcome::Missing),
+        Err(e) => {
+            // `open_nofollow` fails with ELOOP on a symlink (or EISDIR on a
+            // directory on some platforms): inspect the entry to tell
+            // non-regular files apart from real I/O errors.
+            if let Ok(m) = fs::symlink_metadata(path)
+                && !m.file_type().is_file()
+            {
+                return corrupt("not a regular file");
+            }
+            return Err(e.into());
+        }
+    };
+    let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return corrupt("not a regular file");
     }
@@ -381,7 +410,6 @@ pub(crate) fn read_verified_at(path: &Path, kind: Kind, id: &ObjectId) -> Result
     if meta.len() > (HEADER_LEN + MAX_OBJECT) as u64 {
         return corrupt("larger than any object");
     }
-    let mut file = fsio::open_nofollow(path)?;
     let mut head = [0_u8; HEADER_LEN];
     file.read_exact(&mut head)?;
     if &head[..4] != MAGIC {

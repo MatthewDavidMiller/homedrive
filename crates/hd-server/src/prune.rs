@@ -80,7 +80,7 @@ pub fn prune(store: &Store, user: &str, p: &Prune, now_ms: i64) -> Result<Vec<St
     found.sort_unstable_by(|a, b| b.cmp(a));
     let mut trashed = Vec::new();
     for (touched, path, version) in found.into_iter().skip(p.keep) {
-        if now_ms - touched < p.older_than_ms {
+        if now_ms.saturating_sub(touched) < p.older_than_ms {
             continue;
         }
         let (applied, ()) = store.commit_with(|st| {
