@@ -8,6 +8,8 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Ends a [`Watcher::wait`] from another thread, and every wait after it, so
 /// a waiting thread can sleep for as long as it likes and still stop at once.
@@ -15,6 +17,8 @@ use std::sync::Arc;
 pub struct Waker {
     #[cfg(target_os = "linux")]
     pipe: io::PipeWriter,
+    #[cfg(target_os = "linux")]
+    woken: AtomicBool,
     #[cfg(windows)]
     event: crate::windows::WakeEvent,
 }
@@ -24,7 +28,9 @@ impl Waker {
         #[cfg(target_os = "linux")]
         {
             // Nothing reads it, so it stays readable: one byte is for good.
-            let _ = (&self.pipe).write_all(&[1]);
+            if !self.woken.swap(true, Ordering::AcqRel) {
+                let _ = (&self.pipe).write_all(&[1]);
+            }
         }
         #[cfg(windows)]
         self.event.set();
@@ -50,7 +56,7 @@ impl Watcher {
             Ok(Self {
                 inner: crate::posix::inotify::Inotify::new()?,
                 woken,
-                waker: Arc::new(Waker { pipe }),
+                waker: Arc::new(Waker { pipe, woken: AtomicBool::new(false) }),
             })
         }
         #[cfg(windows)]

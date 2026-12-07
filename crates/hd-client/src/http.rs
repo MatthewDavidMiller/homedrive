@@ -40,11 +40,29 @@ impl Endpoint {
         if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
             return Err(Error::new("the server address is just https://host[:port]"));
         }
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => {
-                (h.to_owned(), p.parse().map_err(|_| Error::new("bad port in the server address"))?)
+        let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+            let Some((h, tail)) = after_open.split_once(']') else {
+                return Err(Error::new("bad IPv6 address in the server address"));
+            };
+            if h.is_empty() {
+                return Err(Error::new("bad IPv6 address in the server address"));
             }
-            _ => (rest.to_owned(), if tls { 443 } else { 80 }),
+            let port = if tail.is_empty() {
+                if tls { 443 } else { 80 }
+            } else if let Some(p) = tail.strip_prefix(':') {
+                p.parse().map_err(|_| Error::new("bad port in the server address"))?
+            } else {
+                return Err(Error::new("the server address is just https://host[:port]"));
+            };
+            (format!("[{h}]"), port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((h, p)) => (
+                    h.to_owned(),
+                    p.parse().map_err(|_| Error::new("bad port in the server address"))?,
+                ),
+                None => (rest.to_owned(), if tls { 443 } else { 80 }),
+            }
         };
         // Plain HTTP would send the password and the device token in the
         // clear; it is only for a server on this same machine.
@@ -92,9 +110,16 @@ impl Write for Conn {
     }
 }
 
-/// A status, headers, the body length (none: to the end of the
-/// connection), and whether the connection closes afterwards.
-type Head = (u16, Vec<(String, String)>, Option<u64>, bool);
+/// How a response's body is framed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    Length(u64),
+    Chunked,
+    UntilEof,
+}
+
+/// A status, headers, body framing, and whether the connection closes afterwards.
+type Head = (u16, Vec<(String, String)>, BodyFraming, bool);
 
 /// The waits after each HTTP 429, in seconds. A first sync is thousands of
 /// small requests, and rate limits in front of the server are normal, so this
@@ -227,8 +252,21 @@ impl Http {
         self.authorization = authorization;
     }
 
+    fn bare_host(&self) -> &str {
+        self.endpoint.host.trim_start_matches('[').trim_end_matches(']')
+    }
+
+    fn host_header(&self) -> String {
+        let default_port = if self.endpoint.tls { 443 } else { 80 };
+        if self.endpoint.port == default_port {
+            self.endpoint.host.clone()
+        } else {
+            format!("{}:{}", self.endpoint.host, self.endpoint.port)
+        }
+    }
+
     fn connect(&self) -> io::Result<BufReader<Conn>> {
-        let addrs = (self.endpoint.host.as_str(), self.endpoint.port).to_socket_addrs()?;
+        let addrs = (self.bare_host(), self.endpoint.port).to_socket_addrs()?;
         let mut last = io::Error::new(ErrorKind::NotFound, "the server's name did not resolve");
         for addr in addrs {
             match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
@@ -238,7 +276,7 @@ impl Http {
                     s.set_nodelay(true)?;
                     let conn = match &self.tls {
                         Some(client) => {
-                            let host = CString::new(self.endpoint.host.as_bytes())
+                            let host = CString::new(self.bare_host().as_bytes())
                                 .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "bad host"))?;
                             Conn::Tls(Box::new(client.connect(s, &host)?))
                         }
@@ -266,13 +304,13 @@ impl Http {
         body: &[&[u8]],
         extra: Option<(&str, &str)>,
     ) -> io::Result<()> {
+        let host_header = self.host_header();
         let conn = match &mut self.conn {
             Some(c) => c,
             None => self.conn.insert(self.connect()?),
         };
         let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\nContent-Length: {}\r\nUser-Agent: homedrive/{}\r\n",
-            self.endpoint.host,
+            "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: {}\r\nContent-Length: {}\r\nUser-Agent: homedrive/{}\r\n",
             self.authorization,
             body.iter().map(|part| part.len()).sum::<usize>(),
             hd_common::VERSION
@@ -297,60 +335,76 @@ impl Http {
         w.flush()
     }
 
-    /// Reads the status line and headers. `None` length means the body
-    /// runs to the end of the connection.
+    /// Reads the status line and headers, skipping up to 4 interim `100` responses.
     fn read_head(&mut self) -> io::Result<Head> {
-        let conn = self.conn.as_mut().ok_or_else(|| io::Error::other("not connected"))?;
-        let mut total = 0;
-        let mut line = Vec::new();
-        let mut lines = Vec::new();
-        loop {
-            line.clear();
-            let n = conn.by_ref().take(MAX_HEADER as u64).read_until(b'\n', &mut line)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "the server closed the connection",
-                ));
-            }
-            total += n;
-            if total > MAX_HEADER {
-                return Err(io::Error::new(ErrorKind::InvalidData, "response headers too long"));
-            }
-            let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
-            if text.is_empty() {
-                if lines.is_empty() {
-                    continue;
+        for _ in 0..5 {
+            let conn = self.conn.as_mut().ok_or_else(|| io::Error::other("not connected"))?;
+            let mut total = 0;
+            let mut line = Vec::new();
+            let mut lines = Vec::new();
+            loop {
+                line.clear();
+                let n = conn.by_ref().take(MAX_HEADER as u64).read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "the server closed the connection",
+                    ));
                 }
-                break;
+                total += n;
+                if total > MAX_HEADER {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "response headers too long",
+                    ));
+                }
+                let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_owned();
+                if text.is_empty() {
+                    if lines.is_empty() {
+                        continue;
+                    }
+                    break;
+                }
+                lines.push(text);
             }
-            lines.push(text);
-        }
-        let status_line = lines.first().ok_or_else(|| io::Error::other("no status line"))?;
-        let status = status_line
-            .split(' ')
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "bad status line"))?;
-        let mut headers = Vec::new();
-        for l in &lines[1..] {
-            if let Some((k, v)) = l.split_once(':') {
-                headers.push((k.trim().to_owned(), v.trim().to_owned()));
+            let status_line = lines.first().ok_or_else(|| io::Error::other("no status line"))?;
+            let status = status_line
+                .split(' ')
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "bad status line"))?;
+            if status == 100 {
+                continue;
             }
+            let mut headers = Vec::new();
+            for l in &lines[1..] {
+                if let Some((k, v)) = l.split_once(':') {
+                    headers.push((k.trim().to_owned(), v.trim().to_owned()));
+                }
+            }
+            let get = |name: &str| {
+                headers
+                    .iter()
+                    .find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            };
+            let chunked = get("transfer-encoding").is_some_and(|v| {
+                v.rsplit(',').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"))
+            });
+            let framing = if status == 204 || status == 304 || (100..200).contains(&status) {
+                BodyFraming::Length(0)
+            } else if chunked {
+                BodyFraming::Chunked
+            } else if let Some(n) = get("content-length").and_then(|v| v.parse().ok()) {
+                BodyFraming::Length(n)
+            } else {
+                BodyFraming::UntilEof
+            };
+            let close = get("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"))
+                || framing == BodyFraming::UntilEof;
+            return Ok((status, headers, framing, close));
         }
-        let get = |name: &str| {
-            headers
-                .iter()
-                .find(|(k, _): &&(String, String)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.clone())
-        };
-        let length = get("content-length").and_then(|v| v.parse().ok());
-        let close =
-            get("connection").is_some_and(|v| v.eq_ignore_ascii_case("close")) || length.is_none();
-        if status == 100 {
-            return self.read_head();
-        }
-        Ok((status, headers, length, close))
+        Err(io::Error::new(ErrorKind::InvalidData, "too many 100 Continue responses"))
     }
 
     fn exchange(
@@ -363,40 +417,52 @@ impl Http {
         sink: Option<&mut dyn Write>,
     ) -> io::Result<Reply> {
         self.send(method, target, content_type, body, extra)?;
-        let (status, headers, length, close) = self.read_head()?;
+        let (status, headers, framing, close) = self.read_head()?;
         let conn = self.conn.as_mut().ok_or_else(|| io::Error::other("not connected"))?;
         let mut reply = Reply { status, headers, body: Vec::new() };
         match sink {
-            Some(out) if status == 200 || status == 206 => {
-                let copied = pass_on(conn, length.unwrap_or(MAX_BODY as u64 + 1), out)?;
-                if length.is_some_and(|n| n != copied) {
-                    return Err(io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "the download was cut short",
-                    ));
+            Some(out) if status == 200 || status == 206 => match framing {
+                BodyFraming::Chunked => {
+                    read_chunked_body(conn, u64::MAX, out)?;
                 }
-            }
-            _ => {
-                // Sized at once: growing as it arrives would hold the reply
-                // twice at each doubling. Without the memory it grows anyway,
-                // since a length is only what the server claims.
-                if let Some(n) = length {
-                    let n = usize::try_from(n).unwrap_or(MAX_BODY).min(MAX_BODY);
-                    let _ = reply.body.try_reserve_exact(n);
+                BodyFraming::Length(n) => {
+                    let copied = pass_on(conn, n, out)?;
+                    if copied != n {
+                        return Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "the download was cut short",
+                        ));
+                    }
                 }
-                // One byte past the limit tells a reply that is too large.
-                let limit = length.unwrap_or(u64::MAX).min(MAX_BODY as u64 + 1);
-                pass_on(conn, limit, &mut reply.body)?;
-                if reply.body.len() > MAX_BODY {
-                    return Err(io::Error::new(ErrorKind::InvalidData, "response too large"));
+                BodyFraming::UntilEof => {
+                    pass_on(conn, u64::MAX, out)?;
                 }
-                if length.is_some_and(|n| n != reply.body.len() as u64) {
-                    return Err(io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "the response was cut short",
-                    ));
+            },
+            _ => match framing {
+                BodyFraming::Chunked => {
+                    read_chunked_body(conn, MAX_BODY as u64, &mut reply.body)?;
                 }
-            }
+                BodyFraming::Length(n) => {
+                    if n > MAX_BODY as u64 {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "response too large"));
+                    }
+                    let cap = usize::try_from(n).unwrap_or(MAX_BODY);
+                    let _ = reply.body.try_reserve_exact(cap);
+                    let copied = pass_on(conn, n, &mut reply.body)?;
+                    if copied != n {
+                        return Err(io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "the response was cut short",
+                        ));
+                    }
+                }
+                BodyFraming::UntilEof => {
+                    pass_on(conn, MAX_BODY as u64 + 1, &mut reply.body)?;
+                    if reply.body.len() > MAX_BODY {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "response too large"));
+                    }
+                }
+            },
         }
         if close {
             self.conn = None;
@@ -493,10 +559,93 @@ impl Http {
     }
 
     fn download_once(&mut self, target: &str, sink: &mut dyn Write) -> Result<Reply> {
-        self.exchange("GET", target, None, &[], None, Some(sink)).map_err(|e| {
-            self.conn = None;
-            Error::new(format!("download failed: {e}"))
-        })
+        struct Tracked<'w> {
+            out: &'w mut dyn Write,
+            wrote: u64,
+        }
+        impl Write for Tracked<'_> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.out.write(buf)?;
+                self.wrote += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.out.flush()
+            }
+        }
+        let reused = self.conn.is_some();
+        let mut tracked = Tracked { out: sink, wrote: 0 };
+        match self.exchange("GET", target, None, &[], None, Some(&mut tracked)) {
+            Ok(r) => Ok(r),
+            Err(_) if reused && tracked.wrote == 0 => {
+                self.conn = None;
+                self.exchange("GET", target, None, &[], None, Some(tracked.out)).map_err(|e| {
+                    self.conn = None;
+                    Error::new(format!("download failed: {e}"))
+                })
+            }
+            Err(e) => {
+                self.conn = None;
+                Err(Error::new(format!("download failed: {e}")))
+            }
+        }
+    }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body up to `max` bytes.
+fn read_chunked_body(conn: &mut BufReader<Conn>, max: u64, out: &mut dyn Write) -> io::Result<u64> {
+    let mut total = 0_u64;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = conn.by_ref().take(4096).read_until(b'\n', &mut line)?;
+        if n == 0 || !line.ends_with(b"\n") {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "chunked response cut short"));
+        }
+        let head = std::str::from_utf8(&line)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "bad chunk header"))?
+            .trim_end_matches(['\r', '\n']);
+        let size_text = head.split(';').next().unwrap_or("").trim();
+        if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(ErrorKind::InvalidData, "bad chunk size"));
+        }
+        let size = u64::from_str_radix(size_text, 16)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "bad chunk size"))?;
+        if size == 0 {
+            // Drain trailer headers up to the terminating empty line.
+            let mut trailers = 0;
+            loop {
+                line.clear();
+                let t = conn.by_ref().take(4096).read_until(b'\n', &mut line)?;
+                if t == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "chunk trailers cut short",
+                    ));
+                }
+                trailers += t;
+                if trailers > MAX_HEADER {
+                    return Err(io::Error::new(ErrorKind::InvalidData, "chunk trailers too long"));
+                }
+                if line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+            }
+            return Ok(total);
+        }
+        if total.saturating_add(size) > max {
+            return Err(io::Error::new(ErrorKind::InvalidData, "response too large"));
+        }
+        let copied = pass_on(conn, size, out)?;
+        if copied != size {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "chunk body cut short"));
+        }
+        total += copied;
+        line.clear();
+        let crlf = conn.by_ref().take(4).read_until(b'\n', &mut line)?;
+        if crlf == 0 || (line != b"\r\n" && line != b"\n") {
+            return Err(io::Error::new(ErrorKind::InvalidData, "bad chunk terminator"));
+        }
     }
 }
 
@@ -620,7 +769,14 @@ mod tests {
             Endpoint { tls: false, host: "127.0.0.1".into(), port: 8080 }
         );
         assert!(Endpoint::parse("http://localhost:8080").is_ok());
-        assert!(Endpoint::parse("http://[::1]:8080").is_ok());
+        assert_eq!(
+            Endpoint::parse("http://[::1]").unwrap(),
+            Endpoint { tls: false, host: "[::1]".into(), port: 80 }
+        );
+        assert_eq!(
+            Endpoint::parse("http://[::1]:8080").unwrap(),
+            Endpoint { tls: false, host: "[::1]".into(), port: 8080 }
+        );
         // Plain HTTP anywhere else would send credentials in the clear.
         for bad in [
             "drive.example",
@@ -634,5 +790,25 @@ mod tests {
         ] {
             assert!(Endpoint::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn chunked_responses_are_decoded() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut head = [0_u8; 4096];
+            let _ = s.read(&mut head).unwrap();
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        });
+        let mut http =
+            Http::new(Endpoint::parse(&address).unwrap(), None, "Bearer x".into()).unwrap();
+        assert_eq!(http.request("GET", "/", None, b"").unwrap().body, b"hello world");
+        server.join().unwrap();
     }
 }

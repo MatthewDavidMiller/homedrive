@@ -126,7 +126,8 @@ impl Store {
             st.users
                 .iter()
                 .map(|(user, ns)| {
-                    let floor = (now_ms - policy.lookback_ms)
+                    let floor = now_ms
+                        .saturating_sub(policy.lookback_ms)
                         .max(since.get(user).copied().unwrap_or(i64::MIN));
                     let mut events = Vec::new();
                     for (path, e) in &ns.entries {
@@ -208,7 +209,7 @@ fn window(
             }
             Event::Delete { files } => deleted += files,
         }
-        while events[start].0 < at - policy.window_ms {
+        while events[start].0 < at.saturating_sub(policy.window_ms) {
             match &events[start].1 {
                 Event::Change { path, .. } => {
                     if let Some(slot) = paths.get_mut(path.as_str()) {

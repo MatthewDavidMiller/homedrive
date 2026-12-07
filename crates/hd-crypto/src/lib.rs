@@ -104,10 +104,17 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) -> Resu
 
 pub use safe::{GCM_KEY_LEN, GCM_NONCE_LEN, GCM_TAG_LEN};
 
+/// Upper bound on memory scrypt may allocate (512 MiB), so untrusted KDF
+/// parameters cannot exhaust memory.
+const MAX_SCRYPT_MEM: u64 = 512 << 20;
+
 /// scrypt (RFC 7914) with cost `n` (a power of two), block size `r` and
 /// parallelism `p`, filling `out`. Uses up to about `128 * n * r` bytes.
 pub fn scrypt(pass: &[u8], salt: &[u8], n: u64, r: u64, p: u64, out: &mut [u8]) -> Result<()> {
     let max_mem = n.saturating_mul(r).saturating_mul(128).saturating_add(64 << 20);
+    if max_mem > MAX_SCRYPT_MEM {
+        return Err(CryptoError);
+    }
     safe::scrypt(pass, salt, n, r, p, max_mem, out).then_some(()).ok_or(CryptoError)
 }
 

@@ -122,11 +122,16 @@ impl Store {
     /// Every object the metadata needs: each referenced manifest and the
     /// chunks it uses. Any manifest that cannot be read stops the
     /// collection, since its chunks would otherwise look unreferenced.
-    fn mark(&self) -> Result<HashSet<(Kind, ObjectId)>> {
+    fn mark(&self, dry_run: bool) -> Result<HashSet<(Kind, ObjectId)>> {
         let manifests = self.read(crate::model::State::referenced_manifests);
         let mut live = HashSet::new();
         for m in manifests {
-            let used = Manifest::objects_used(self.objects(), &m).map_err(|e| {
+            let used = if dry_run {
+                Manifest::objects_used_readonly(self.objects(), &m)
+            } else {
+                Manifest::objects_used(self.objects(), &m)
+            }
+            .map_err(|e| {
                 Error::new(format!(
                     "manifest {m} is referenced but unreadable ({e}); not collecting anything"
                 ))
@@ -148,6 +153,7 @@ impl Store {
     ///    `gc-trash/`, unless a commit used it since the mark. Each move
     ///    holds the GC gate's write side, so no commit is half way through.
     pub fn collect_garbage(&self, now_ms: i64, options: &GcOptions) -> Result<GcReport> {
+        let _run = self.gc.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
         {
             let _w = self.gc.gate.write().unwrap_or_else(PoisonError::into_inner);
             let mut t = self.gc.touched.lock().unwrap_or_else(PoisonError::into_inner);
@@ -162,7 +168,7 @@ impl Store {
     }
 
     fn collect(&self, now_ms: i64, options: &GcOptions) -> Result<GcReport> {
-        let live = self.mark()?;
+        let live = self.mark(options.dry_run)?;
         let mut report = GcReport { live: live.len(), ..GcReport::default() };
         let objects = self.objects();
         let trash_root = objects.root().join("gc-trash");
@@ -183,7 +189,7 @@ impl Store {
         }
         days.sort();
         for (day, dir) in days {
-            if (today - day) * DAY_MS < options.hold_ms {
+            if today.saturating_sub(day).saturating_mul(DAY_MS) < options.hold_ms {
                 continue;
             }
             for e in fs::read_dir(&dir)? {
@@ -224,8 +230,13 @@ impl Store {
             }
         }
 
-        // Stage 1.
+        // Stage 1: skipped while a store copy is in flight so objects
+        // referenced by its earlier metadata listing stay in place.
+        if !options.dry_run && self.gc.copy_pins.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return Ok(report);
+        }
         let day_dir = trash_root.join(today.to_string());
+        let mut day_dir_ready = false;
         for kind in Kind::ALL {
             objects.for_each(kind, |id, path, meta| {
                 if live.contains(&(kind, id)) {
@@ -235,7 +246,16 @@ impl Store {
                     report.young += 1;
                     return Ok(());
                 }
+                if !options.dry_run && !day_dir_ready {
+                    fsio::mkdir_durable(&day_dir, 0o700)?;
+                    day_dir_ready = true;
+                }
                 let _w = self.gc.gate.write().unwrap_or_else(PoisonError::into_inner);
+                if !options.dry_run
+                    && self.gc.copy_pins.load(std::sync::atomic::Ordering::Acquire) > 0
+                {
+                    return Ok(());
+                }
                 let touched = self
                     .gc
                     .touched
@@ -247,7 +267,6 @@ impl Store {
                     return Ok(());
                 }
                 if !options.dry_run {
-                    fsio::mkdir_durable(&day_dir, 0o700)?;
                     let to = day_dir.join(trash_name(kind, &id));
                     if fs::symlink_metadata(&to).is_ok() {
                         // Collected once today already, re-uploaded, and

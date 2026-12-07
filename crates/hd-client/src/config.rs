@@ -137,9 +137,18 @@ impl Config {
     /// files, from two places, and each one's trash and staging would look
     /// like changes to the other.
     pub fn check_folders(&self) -> Result<()> {
+        let norm = |p: &Path| -> PathBuf {
+            if cfg!(windows) {
+                PathBuf::from(p.to_string_lossy().to_uppercase())
+            } else {
+                p.to_path_buf()
+            }
+        };
         for (i, a) in self.folders.iter().enumerate() {
+            let na = norm(&a.local);
             for b in &self.folders[i + 1..] {
-                if a.local.starts_with(&b.local) || b.local.starts_with(&a.local) {
+                let nb = norm(&b.local);
+                if na.starts_with(&nb) || nb.starts_with(&na) {
                     return Err(Error::new(format!(
                         "the synced folders {} and {} overlap; each folder may be synced only \
                          once, and not inside another",
@@ -154,15 +163,20 @@ impl Config {
 
     /// The engine's view of a configured folder.
     pub fn folder(&self, f: &FolderConfig) -> Result<Folder> {
-        let key = hd_crypto::sha256(f.local.as_os_str().as_encoded_bytes())
-            .map_err(|_| Error::new("SHA-256 failed"))?;
         Ok(Folder {
             local: f.local.clone(),
             remote: f.remote.clone(),
             ignore: f.ignore.clone(),
-            state_dir: state_root()?.join(&hd_crypto::hex(&key)[..16]),
+            state_dir: state_dir_for(&f.local)?,
         })
     }
+}
+
+/// The state directory for a folder rooted at `local`.
+pub fn state_dir_for(local: &Path) -> Result<PathBuf> {
+    let key = hd_crypto::sha256(local.as_os_str().as_encoded_bytes())
+        .map_err(|_| Error::new("SHA-256 failed"))?;
+    Ok(state_root()?.join(&hd_crypto::hex(&key)[..16]))
 }
 
 /// Adds a folder to the configuration and marks it as synced, or restores

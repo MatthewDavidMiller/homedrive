@@ -325,7 +325,12 @@ fn confirm() -> Result<()> {
             local.display(),
             if st.ransomware_suspected { ", although they looked like encryption" } else { "" }
         );
-        Some(Request { at_ms: hd_common::timefmt::unix_ms(), deletes, changes, verify: false })
+        Some(Request {
+            at_ms: hd_common::timefmt::unix_ms(),
+            deletes: st.held_deletes,
+            changes: st.held_changes,
+            verify: false,
+        })
     })
 }
 

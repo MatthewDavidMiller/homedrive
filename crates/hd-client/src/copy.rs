@@ -220,6 +220,9 @@ fn backup_plain(remote: &mut Remote, dir: &Path) -> Result<CopyReport> {
     // 1. The metadata, aside.
     let mut meta = Vec::new();
     for (name, len) in listing.iter().filter(|(n, _)| n.starts_with("meta/")) {
+        if !valid_name(name) {
+            return Err(Error::new(format!("server returned invalid metadata name: {name}")));
+        }
         let (staged, _) = fetch(remote, &staging, name, Some(*len))?;
         meta.push((name.clone(), *len, staged));
     }
@@ -229,6 +232,9 @@ fn backup_plain(remote: &mut Remote, dir: &Path) -> Result<CopyReport> {
     loop {
         let (names, more) = remote.copy_objects(&after)?;
         for name in &names {
+            if !valid_name(name) {
+                return Err(Error::new(format!("server returned invalid object name: {name}")));
+            }
             report.objects += 1;
             let target = dir.join(name);
             if target.is_file() {

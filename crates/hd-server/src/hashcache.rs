@@ -36,6 +36,7 @@ const MAX_FILE: usize = 512 * 1024 * 1024;
 /// What identifies a file's content without reading it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
+    dev: u64,
     ino: u64,
     size: u64,
     mtime_ns: i64,
@@ -46,6 +47,7 @@ impl Stamp {
     fn of(meta: &fs::Metadata) -> Self {
         let ns = |s: i64, n: i64| s.saturating_mul(1_000_000_000).saturating_add(n);
         Self {
+            dev: meta.dev(),
             ino: meta.ino(),
             size: meta.len(),
             mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
@@ -141,7 +143,7 @@ impl HashCache {
 
     fn note_moved(&mut self, kept: &Stamp, now: &Stamp) {
         for (n, differs) in [
-            kept.ino != now.ino,
+            kept.dev != now.dev || kept.ino != now.ino,
             kept.size != now.size,
             kept.mtime_ns != now.mtime_ns,
             kept.ctime_ns != now.ctime_ns,
@@ -197,7 +199,8 @@ impl HashCache {
                 let Ok((sha, size)) = read(abs) else { continue };
                 bytes.fetch_add(size, Ordering::Relaxed);
                 let after = fs::symlink_metadata(abs).map(|m| Stamp::of(&m)).ok();
-                let settled = now - before.mtime_ns.max(before.ctime_ns) >= settled_ns;
+                let settled =
+                    now.saturating_sub(before.mtime_ns.max(before.ctime_ns)) >= settled_ns;
                 {
                     let mut cache = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     if after == Some(*before) && size == before.size && settled {
@@ -273,7 +276,7 @@ impl HashCache {
         let (sha, size) = read(abs)?;
         self.hashed += 1;
         let after = Stamp::of(&fs::symlink_metadata(abs)?);
-        let settled = now - before.mtime_ns.max(before.ctime_ns) >= self.settled_ns;
+        let settled = now.saturating_sub(before.mtime_ns.max(before.ctime_ns)) >= self.settled_ns;
         if after == before && size == before.size && settled {
             self.entries.insert(rel.to_owned(), (before, sha));
             self.dirty = true;
@@ -320,6 +323,7 @@ impl HashCache {
                 &J::O(vec![
                     ("p", s(&**rel)),
                     ("h", s(hd_api::hex(sha))),
+                    ("d", J::U(st.dev)),
                     ("i", J::U(st.ino)),
                     ("s", J::U(st.size)),
                     ("m", J::I(st.mtime_ns)),
@@ -342,6 +346,7 @@ impl HashCache {
 fn parse(line: &str) -> Option<(String, Stamp, [u8; 32])> {
     let v = hd_api::parse(line.as_bytes()).ok()?;
     let stamp = Stamp {
+        dev: hd_api::get_u64(&v, "d").ok()?,
         ino: hd_api::get_u64(&v, "i").ok()?,
         size: hd_api::get_u64(&v, "s").ok()?,
         mtime_ns: hd_api::get_i64(&v, "m").ok()?,

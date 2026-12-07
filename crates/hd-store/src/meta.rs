@@ -115,7 +115,7 @@ fn decode_snapshot(bytes: &[u8], seq: u64) -> Result<State> {
 /// random part keeps a retried recovery (after a crash during the first
 /// attempt) from colliding with what the first attempt set aside.
 fn quarantine_name(base: &str) -> Result<String> {
-    Ok(format!("{base}.{}.{}", timefmt::now_ms(), hd_common::rand::random_hex(4)?))
+    Ok(format!("{base}.{:016}.{}", timefmt::unix_ms(), hd_common::rand::random_hex(4)?))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -234,6 +234,16 @@ impl Meta {
         let mut newest: Option<(u64, u64, u64)> = None;
         for (i, &first) in listing.journals.iter().enumerate() {
             let last = i + 1 == listing.journals.len();
+            // A journal whose entire range is superseded by the verified
+            // snapshot (because the next journal starts at or before
+            // `snapshot_seq + 1`) is not needed for recovery, so damage in
+            // an old unpruned journal must not block opening the store.
+            if let Some(&next_first) = listing.journals.get(i + 1)
+                && snapshot_seq > 0
+                && next_first <= snapshot_seq + 1
+            {
+                continue;
+            }
             let name = journal::file_name(first);
             let path = dir.join(&name);
             if first > state.seq + 1 {
@@ -398,6 +408,9 @@ impl Meta {
         if let Some(why) = &self.poisoned {
             return Err(Error::new(format!("the store stopped accepting writes: {why}")));
         }
+        // Snapshot the state before mutating so a mid-group journal write or
+        // sync failure never leaves unsynced mutations visible to readers.
+        let mut rollback: Option<State> = None;
         let mut out = Vec::with_capacity(count);
         let mut written = 0;
         for i in 0..count {
@@ -420,13 +433,32 @@ impl Meta {
                     continue;
                 }
             };
+            if rollback.is_none() && written == 0 {
+                // Only pay the clone when a group actually writes more than
+                // one record; a single-record group syncs right away.
+                if count > 1 {
+                    rollback = Some(self.state.clone());
+                }
+            }
             if let Err(e) = self.journal.append_unsynced(&record) {
+                if let Some(prev) = rollback {
+                    self.state = prev;
+                }
+                self.poisoned = Some(format!("a journal write failed ({e}); restart to recover"));
+                return Err(e);
+            }
+            if count == 1
+                && let Err(e) = self.journal.sync()
+            {
                 self.poisoned = Some(format!("a journal write failed ({e}); restart to recover"));
                 return Err(e);
             }
             match self.state.apply(&op, seq) {
                 Ok(applied) => out.push(Ok((Some(applied), value))),
                 Err(e) => {
+                    if let Some(prev) = rollback {
+                        self.state = prev;
+                    }
                     self.poisoned = Some(format!("record {seq} failed to apply ({e})"));
                     return Err(Error::new("internal error applying a record"));
                 }
@@ -434,8 +466,12 @@ impl Meta {
             written += 1;
         }
         if written > 0
+            && count > 1
             && let Err(e) = self.journal.sync()
         {
+            if let Some(prev) = rollback {
+                self.state = prev;
+            }
             self.poisoned = Some(format!("a journal write failed ({e}); restart to recover"));
             return Err(e);
         }
@@ -553,9 +589,9 @@ impl Meta {
     }
 
     /// Repairs damaged metadata files from the state in memory: damaged
-    /// snapshots are moved to quarantine, then a fresh checkpoint is
-    /// written, so recovery starts from a good snapshot that needs none of
-    /// the damaged files.
+    /// snapshots are moved to quarantine, a fresh checkpoint is written so
+    /// recovery starts from a good snapshot, and any damaged superseded
+    /// journals are then set aside in quarantine as well.
     pub fn supersede(&mut self, bad_snapshots: &[u64]) -> Result<u64> {
         for seq in bad_snapshots {
             let name = snapshot_name(*seq);
@@ -565,7 +601,29 @@ impl Meta {
                 eprintln!("hd-store: snapshot {seq} is damaged; set aside");
             }
         }
-        self.checkpoint()
+        let seq = self.checkpoint()?;
+        let active_first = self.state.seq + 1;
+        let l = list(&self.dir)?;
+        for first in l.journals {
+            if first >= active_first {
+                continue;
+            }
+            let name = journal::file_name(first);
+            let path = self.dir.join(&name);
+            let damaged = match fsio::read_bounded(&path, MAX_JOURNAL) {
+                Ok(Some(bytes)) => match journal::scan(&bytes, first) {
+                    Ok(scan) => !matches!(scan.tail, Tail::Clean),
+                    Err(_) => true,
+                },
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if damaged && fs::symlink_metadata(&path).is_ok() {
+                fsio::move_new_durable(&path, self.quarantine.join(quarantine_name(&name)?))?;
+                eprintln!("hd-store: superseded journal {name} is damaged; set aside");
+            }
+        }
+        Ok(seq)
     }
 
     pub fn quarantine_dir(&self) -> &Path {

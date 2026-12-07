@@ -143,16 +143,27 @@ fn tar_header(name: &str, len: u64, mtime: i64) -> io::Result<[u8; 512]> {
 }
 
 impl TarCopy<'_> {
+    fn add_open(
+        out: &mut dyn Write,
+        name: &str,
+        file: &mut std::fs::File,
+        len: u64,
+        now: i64,
+    ) -> io::Result<()> {
+        const ZEROS: [u8; 512] = [0_u8; 512];
+        out.write_all(&tar_header(name, len, now)?)?;
+        let copied = io::copy(&mut io::Read::take(file, len), out)?;
+        if copied != len {
+            return Err(io::Error::other(format!("{name} shrank while being copied")));
+        }
+        let pad = usize::try_from((512 - len % 512) % 512).unwrap_or(0);
+        out.write_all(&ZEROS[..pad])
+    }
+
     fn add(&self, out: &mut dyn Write, f: &CopyFile, now: i64) -> io::Result<()> {
         let (mut file, len) = self.app.store.copy_open(&f.name).map_err(io::Error::other)?;
         let len = len.min(f.len);
-        out.write_all(&tar_header(&f.name, len, now)?)?;
-        let copied = io::copy(&mut io::Read::take(&mut file, len), out)?;
-        if copied != len {
-            return Err(io::Error::other(format!("{} shrank while being copied", f.name)));
-        }
-        let pad = (512 - len % 512) % 512;
-        out.write_all(&vec![0_u8; usize::try_from(pad).unwrap_or(0)])
+        Self::add_open(out, &f.name, &mut file, len, now)
     }
 }
 
@@ -168,6 +179,9 @@ impl TarCopy<'_> {
 
     fn write_tar(&self, out: &mut dyn Write) -> io::Result<()> {
         let now = hd_common::timefmt::unix_seconds();
+        // Pin GC Stage 1 while streaming so objects referenced by `copy_meta()`
+        // cannot move to `gc-trash/` mid-backup.
+        let _pin = self.app.store.pin_for_copy();
         {
             for f in self.app.store.copy_meta().map_err(io::Error::other)? {
                 self.add(out, &f, now)?;
@@ -178,8 +192,9 @@ impl TarCopy<'_> {
                     self.app.store.copy_objects(&after, PAGE).map_err(io::Error::other)?;
                 for name in &names {
                     // Objects never change, so their length now is theirs.
-                    let len = self.app.store.copy_open(name).map_err(io::Error::other)?.1;
-                    self.add(out, &CopyFile { name: name.clone(), len }, now)?;
+                    let (mut file, len) =
+                        self.app.store.copy_open(name).map_err(io::Error::other)?;
+                    Self::add_open(out, name, &mut file, len, now)?;
                 }
                 match names.last() {
                     Some(last) if more => after.clone_from(last),

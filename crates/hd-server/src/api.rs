@@ -139,7 +139,8 @@ impl App {
             hd_http::BodyError::TooLarge => error(413, "the request body is too large"),
             hd_http::BodyError::Broken => error(400, "the request body could not be read"),
         })?;
-        hd_api::parse(&body).map_err(|e| error(400, e.message()))
+        let budget = body.len().saturating_mul(8).saturating_add(65536).min(192 * 1024 * 1024);
+        hd_common::json::parse_with_budget(&body, budget).map_err(|e| error(400, e.message()))
     }
 
     fn commit_op(&self, op: &Op) -> Response<'static> {
@@ -260,7 +261,9 @@ impl App {
             {
                 return Ok((None, Some("the file has changed since; nothing was deleted")));
             }
-            if if_empty && ns.is_some_and(|ns| ns.subtree(&path).nth(1).is_some()) {
+            if if_empty
+                && (!entry.node.is_dir() || ns.is_some_and(|ns| ns.subtree(&path).nth(1).is_some()))
+            {
                 return Ok((None, Some("the folder is not empty; nothing was deleted")));
             }
             let op = Op::Trash { user: user.to_owned(), path, deleted_ms: timefmt::unix_ms() };
@@ -649,7 +652,9 @@ impl App {
         let list = ChunkList { chunks: &commit.chunks, size: commit.size, sha256: commit.sha256 };
         match self.store.commit_chunks(&who.user, &commit.path, base, &list, &provenance) {
             Ok(c) => {
-                self.note_commit(&who.user, commit.size);
+                if !c.unchanged {
+                    self.note_commit(&who.user, commit.size);
+                }
                 Response::json(
                     200,
                     CommitResult {
@@ -792,7 +797,9 @@ impl App {
         for (&i, outcome) in going.iter().zip(committed) {
             results[i] = Some(match outcome {
                 Ok(c) => {
-                    self.note_commit(user, batch.commits[i].size);
+                    if !c.unchanged {
+                        self.note_commit(user, batch.commits[i].size);
+                    }
                     BatchResult::Done(CommitResult {
                         path: c.path,
                         version: c.version,

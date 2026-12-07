@@ -688,3 +688,34 @@ fn a_missing_journal_is_refused_rather_than_skipped() {
     assert!(err.message().contains("missing"), "{err}");
     remove(&dir);
 }
+
+#[test]
+fn scrub_metadata_repairs_a_damaged_active_journal_and_store_reopens() {
+    let dir = scratch("scrub-active-journal");
+    Store::init(&dir).unwrap();
+    let ops = ops_of(&script());
+    let expected = model_of(&ops);
+    {
+        let store = Store::open(&dir, &options(0)).unwrap();
+        for op in &ops {
+            store.commit(op).unwrap();
+        }
+        // Corrupt the active journal on disk while the store is open.
+        let j = journals(&dir).pop().unwrap();
+        let mut b = fs::read(&j).unwrap();
+        let mid = b.len() / 2;
+        b[mid] ^= 0xff;
+        fs::write(&j, &b).unwrap();
+        let damaged = store.scrub_metadata().unwrap();
+        assert!(!damaged.is_empty(), "scrub_metadata must detect the damaged journal");
+        // A second scrub sees no remaining damaged metadata files.
+        assert!(store.scrub_metadata().unwrap().is_empty());
+    }
+    // Reopening starts cleanly from the fresh checkpoint without stumbling
+    // over the damaged superseded journal.
+    let store = Store::open(&dir, &options(0)).unwrap();
+    assert_eq!(state(&store), expected);
+    drop(store);
+    still_usable(&dir, &options(0), expected);
+    remove(&dir);
+}

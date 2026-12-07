@@ -740,6 +740,10 @@ fn one_request_lists_the_photos_the_drive_lacks() {
     // An unreadable line is sent for upload rather than skipped.
     assert_eq!(missing(&format!("IMG_0001|{T1}\nodd line")).text(), "2");
     assert_eq!(missing(&format!("IMG_0001|{T1}")).text(), "");
+    // A stored HEIC never masks a MOV companion, and a second photo with the
+    // same name and second is still reported missing until uploaded too.
+    assert_eq!(missing(&format!("IMG_0001.MOV|{T1}")).text(), "1");
+    assert_eq!(missing(&format!("IMG_0001|{T1}\nIMG_0001|{T1}")).text(), "2");
     assert_eq!(missing("").text(), "");
     let r = missing("IMG_0001|20 Nov 2026 at 09:00");
     assert_eq!(r.status, 400);

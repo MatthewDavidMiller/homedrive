@@ -135,26 +135,56 @@ pub fn windows_problem(name: &str) -> Option<&'static str> {
 /// ("yyyy-mm-dd hhmm"). The suffix goes before the extension, so the copy
 /// still opens with the same program.
 pub fn conflict_name(path: &str, device: &str, stamp: &str) -> String {
-    let device: String = device.chars().filter(|c| !c.is_control() && *c != '/').take(32).collect();
-    suffixed_name(path, &format!("conflict {device} {stamp}"))
+    conflict_name_n(path, device, stamp, 1)
 }
 
-/// `path` with " (<label>)" before its extension, kept within the name
-/// length limit by shortening the stem.
+/// As [`conflict_name`], appending a disambiguating counter when `n > 1`
+/// *after* truncating `device` so long device names never collide endlessly.
+pub fn conflict_name_n(path: &str, device: &str, stamp: &str, n: usize) -> String {
+    const WIN_BAD: &[char] = &['\\', ':', '*', '?', '"', '<', '>', '|'];
+    let device: String = device
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && !WIN_BAD.contains(c))
+        .take(32)
+        .collect();
+    if n <= 1 {
+        suffixed_name(path, &format!("conflict {device} {stamp}"))
+    } else {
+        suffixed_name(path, &format!("conflict {device} {n} {stamp}"))
+    }
+}
+
+/// `path` with " (<label>)" before its extension, kept within the name and
+/// path length limits by shortening the stem.
 pub fn suffixed_name(path: &str, label: &str) -> String {
     let (dir, file) = (parent(path), name(path));
-    let (stem, ext) = match file.rfind('.') {
-        Some(i) if i > 0 => (&file[..i], &file[i..]),
-        _ => (file, ""),
-    };
     let label: String = label.chars().filter(|c| !c.is_control() && *c != '/').collect();
     let suffix = format!(" ({label})");
-    let room = MAX_COMPONENT.saturating_sub(suffix.len() + ext.len());
+    let (stem, ext) = match file.rfind('.') {
+        Some(i) if i > 0 && file[i..].len() + suffix.len() <= MAX_COMPONENT => {
+            (&file[..i], &file[i..])
+        }
+        _ => (file, ""),
+    };
+    let max_comp = if dir.is_empty() {
+        MAX_COMPONENT.min(MAX_PATH)
+    } else {
+        MAX_COMPONENT.min(MAX_PATH.saturating_sub(dir.len() + 1))
+    };
+    let room = max_comp.saturating_sub(suffix.len() + ext.len());
     let mut cut = stem.len().min(room);
     while !stem.is_char_boundary(cut) {
         cut -= 1;
     }
-    join(dir, &format!("{}{suffix}{ext}", &stem[..cut]))
+    let mut base = format!("{}{suffix}{ext}", &stem[..cut]);
+    if base.len() > max_comp {
+        let mut end = max_comp;
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        base.truncate(end);
+    }
+    join(dir, &base)
 }
 
 #[cfg(test)]

@@ -13,8 +13,18 @@ mod os {
     const PRIO_PROCESS: c_int = 0;
     /// `nice` for a program that yields to anything ordinary.
     const NICE: c_int = 10;
+    #[cfg(target_arch = "x86_64")]
     const SYS_IOPRIO_SET: c_long = 251;
+    #[cfg(target_arch = "x86_64")]
     const SYS_IOPRIO_GET: c_long = 252;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_IOPRIO_SET: c_long = 30;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_IOPRIO_GET: c_long = 31;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_IOPRIO_SET: c_long = -1;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    const SYS_IOPRIO_GET: c_long = -1;
     const IOPRIO_WHO_PROCESS: c_long = 1;
     const THIS_THREAD: c_long = 0;
     const IOPRIO_CLASS_IDLE: c_long = 3;
@@ -31,6 +41,9 @@ mod os {
         if unsafe { setpriority(PRIO_PROCESS, 0, NICE) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        if SYS_IOPRIO_SET < 0 {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
         let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
         // SAFETY: plain values; 0 means the calling thread.
         if unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, THIS_THREAD, idle) } != 0 {
@@ -40,11 +53,14 @@ mod os {
     }
 
     pub(super) fn active() -> bool {
+        if SYS_IOPRIO_GET < 0 {
+            return false;
+        }
         // SAFETY: plain values; 0 means the calling thread.
         let nice = unsafe { getpriority(PRIO_PROCESS, 0) };
         // SAFETY: plain values; 0 means the calling thread.
         let io = unsafe { syscall(SYS_IOPRIO_GET, IOPRIO_WHO_PROCESS, THIS_THREAD) };
-        nice >= NICE && io >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_IDLE
+        nice >= NICE && io >= 0 && io >> IOPRIO_CLASS_SHIFT == IOPRIO_CLASS_IDLE
     }
 }
 

@@ -548,6 +548,14 @@ enum Delete {
     RemoteDir(String),
 }
 
+impl Delete {
+    fn path(&self) -> &str {
+        match self {
+            Self::LocalFile(p) | Self::RemoteFile(p) | Self::LocalDir(p) | Self::RemoteDir(p) => p,
+        }
+    }
+}
+
 impl Engine {
     /// Opens the folder for syncing; fails if another process is syncing
     /// it.
@@ -718,11 +726,15 @@ impl Engine {
 
     /// The local path of a server path, if it is inside this folder.
     fn local_rel<'p>(&self, path: &'p str) -> Option<&'p str> {
+        pathname::validate(path).ok()?;
         let prefix = &self.folder.remote;
-        if prefix.is_empty() {
-            return Some(path);
-        }
-        path.strip_prefix(prefix.as_str())?.strip_prefix('/')
+        let rel = if prefix.is_empty() {
+            path
+        } else {
+            path.strip_prefix(prefix.as_str())?.strip_prefix('/')?
+        };
+        pathname::validate(rel).ok()?;
+        Some(rel)
     }
 
     fn abs(&self, rel: &str) -> PathBuf {
@@ -974,10 +986,12 @@ impl Engine {
             .partition(|rel| vcs::meta_root(rel).is_none_or(|(_, inner)| vcs::is_object(inner)));
         let mut deletes = Vec::new();
         let mut edits = Vec::new();
+        let mut failed_vcs: BTreeSet<String> = BTreeSet::new();
         let total = settled_paths + first.len() + later.len();
         self.progress.total.store(total as u64, Ordering::Relaxed);
         self.progress.checked.store(settled_paths as u64, Ordering::Relaxed);
-        for rel in first.iter().chain(&later) {
+        for (idx, rel) in first.iter().chain(&later).enumerate() {
+            let in_first = idx < first.len();
             self.progress.checked.fetch_add(1, Ordering::Relaxed);
             self.progress.uploaded.store(report.uploaded.len() as u64, Ordering::Relaxed);
             self.progress.downloaded.store(report.downloaded.len() as u64, Ordering::Relaxed);
@@ -986,7 +1000,7 @@ impl Engine {
                 continue;
             }
             if let Some((meta, inner)) = vcs::meta_root(rel)
-                && (busy.contains(meta) || vcs::is_lock(inner))
+                && (busy.contains(meta) || failed_vcs.contains(meta) || vcs::is_lock(inner))
             {
                 continue;
             }
@@ -1012,13 +1026,30 @@ impl Engine {
                 if Self::state_failed(&e) {
                     return Err(e);
                 }
+                if in_first && let Some((meta, _)) = vcs::meta_root(rel) {
+                    failed_vcs.insert(meta.to_owned());
+                }
                 report.errors.push((rel.clone(), e.message().to_owned()));
             }
         }
+        if !failed_vcs.is_empty() {
+            edits.retain(|(rel, _)| {
+                vcs::meta_root(rel).is_none_or(|(meta, _)| !failed_vcs.contains(meta))
+            });
+            deletes.retain(|d| {
+                vcs::meta_root(d.path()).is_none_or(|(meta, _)| !failed_vcs.contains(meta))
+            });
+        }
         self.send_batch(&mut report)?;
         self.fetch_batch(&mut trash, &mut report)?;
-        let suspected = self.change_phase(edits, request.map(|r| r.changes), &mut report)?;
-        self.delete_phase(deletes, &mut trash, &mut report, request.map(|r| r.deletes), suspected)?;
+        let suspected = self.change_phase(edits, request.and_then(|r| r.changes), &mut report)?;
+        self.delete_phase(
+            deletes,
+            &mut trash,
+            &mut report,
+            request.and_then(|r| r.deletes),
+            suspected,
+        )?;
         self.verify_some(&mut report, request.is_some_and(|r| r.verify))?;
         self.heal_server(&mut report)?;
         Ok(report)
@@ -1869,18 +1900,33 @@ impl Engine {
     ) -> Result<bool> {
         let abs = self.abs(rel);
         self.moment(Moment::BeforeReplace, &abs);
-        match (stat(&abs), expect) {
-            (None, _) => {}
-            (Some(_), Some(s)) => {
+        let took = match (stat(&abs), expect) {
+            (None, _) => false,
+            (Some(before), Some(s)) => {
+                // For local bit-rot repair (`!trash.expires()`), re-check the
+                // full stat (including `ctime_ns`) right before moving aside so
+                // a legitimate mtime-preserving edit made during a slow
+                // download is never overwritten.
+                if !trash.expires() && !same_stat(&before, s) {
+                    return Ok(false);
+                }
                 if !self.take_if_unchanged(&abs, rel, s, trash)? {
                     return Ok(false);
                 }
+                true
             }
             (Some(_), None) => return Ok(false),
-        }
+        };
         // Never replaces: a file that appeared at the name since is left
-        // alone, and the next round compares it afresh.
-        if staged.commit_new(&abs).is_err() {
+        // alone, and the next round compares it afresh. If we already moved
+        // the old file aside and `commit_new` failed without another file
+        // taking its place, forget `synced` so the next round re-downloads
+        // instead of treating the vacant path as a local deletion.
+        if let Err(e) = staged.commit_new(&abs) {
+            if took && stat(&abs).is_none() {
+                self.state.del_synced(rel)?;
+                return Err(e);
+            }
             return Ok(false);
         }
         let entry = stat(&abs).ok_or_else(|| Error::new("the downloaded file vanished"))?;
@@ -1993,15 +2039,7 @@ impl Engine {
         }
         // Deepest first, so a folder is handled after what was in it.
         let mut deletes = deletes;
-        deletes.sort_by(|a, b| {
-            let key = |d: &Delete| match d {
-                Delete::LocalFile(p)
-                | Delete::RemoteFile(p)
-                | Delete::LocalDir(p)
-                | Delete::RemoteDir(p) => p.clone(),
-            };
-            key(b).cmp(&key(a))
-        });
+        deletes.sort_by(|a, b| b.path().cmp(a.path()));
         for d in deletes {
             let result = match &d {
                 Delete::LocalFile(rel) => self.delete_local(rel, trash, report),

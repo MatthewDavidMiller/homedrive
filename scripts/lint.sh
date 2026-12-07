@@ -16,7 +16,7 @@ echo "== base image pins"
 # Every base image is an official image pinned by digest, and the toolbox and
 # the shipped image share one Alpine digest so they cannot drift apart.
 digests=()
-for file in Containerfile tools/toolbox/Dockerfile; do
+for file in Containerfile tools/toolbox/Dockerfile tools/windows/Dockerfile; do
     while IFS= read -r line; do
         [[ "${line}" == *"@\${ALPINE_DIGEST}"* || "${line}" =~ @sha256:[0-9a-f]{64} ]] || {
             echo "ERROR: ${file}: unpinned base image: ${line}" >&2
@@ -29,7 +29,7 @@ for file in Containerfile tools/toolbox/Dockerfile; do
     done < <(grep -E '^FROM ' "${file}")
     digests+=("$(sed -n 's/^ARG ALPINE_DIGEST=\(sha256:[0-9a-f]\{64\}\)$/\1/p' "${file}")")
 done
-[[ -n "${digests[0]}" && "${digests[0]}" == "${digests[1]}" ]] || {
-    echo "ERROR: Containerfile and tools/toolbox/Dockerfile must pin the same ALPINE_DIGEST" >&2
+[[ -n "${digests[0]}" && "${digests[0]}" == "${digests[1]}" && "${digests[0]}" == "${digests[2]}" ]] || {
+    echo "ERROR: Containerfile, tools/toolbox/Dockerfile, and tools/windows/Dockerfile must pin the same ALPINE_DIGEST" >&2
     exit 1
 }

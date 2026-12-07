@@ -119,9 +119,16 @@ impl Conn<'_> {
 
     /// Reads more from the socket; `Ok(0)` at end of stream.
     fn fill(&mut self) -> io::Result<usize> {
-        if self.start > 0 && self.start == self.buf.len() {
-            self.buf.clear();
-            self.start = 0;
+        if self.start > 0 {
+            if self.start == self.buf.len() {
+                self.buf.clear();
+                self.start = 0;
+            } else if self.start >= 4096 || self.start * 2 >= self.buf.len() {
+                let rem = self.buf.len() - self.start;
+                self.buf.copy_within(self.start.., 0);
+                self.buf.truncate(rem);
+                self.start = 0;
+            }
         }
         let mut chunk = [0_u8; 8192];
         loop {
@@ -233,7 +240,10 @@ impl Body<'_, '_> {
             let size_text = line.split(|&b| b == b';').next().unwrap_or(&[]);
             let size_text = std::str::from_utf8(size_text)
                 .map_err(|_| io::Error::new(ErrorKind::InvalidData, "bad chunk size"))?
-                .trim();
+                .trim_matches(|c| c == ' ' || c == '\t');
+            if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::new(ErrorKind::InvalidData, "bad chunk size"));
+            }
             let size = u64::from_str_radix(size_text, 16)
                 .map_err(|_| io::Error::new(ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
@@ -642,11 +652,13 @@ impl StreamSource for Limit<'_> {
         struct Cut<'w> {
             out: &'w mut dyn Write,
             left: u64,
+            stopped: bool,
         }
         impl Write for Cut<'_> {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 if self.left == 0 {
                     // Enough was sent: stop the source.
+                    self.stopped = true;
                     return Err(io::Error::other("range complete"));
                 }
                 let n = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
@@ -658,10 +670,10 @@ impl StreamSource for Limit<'_> {
                 self.out.flush()
             }
         }
-        let mut cut = Cut { out, left: self.len };
+        let mut cut = Cut { out, left: self.len, stopped: false };
         match self.inner.pump(&mut cut) {
             Ok(()) => Ok(()),
-            Err(_) if cut.left == 0 => Ok(()),
+            Err(_) if cut.stopped => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -748,7 +760,10 @@ fn head_block(r: &Response<'_>, hsts: bool, close: bool) -> String {
         ResponseBody::File { len, .. } => Some(*len),
         ResponseBody::Stream { length, .. } => *length,
     };
-    if let Some(n) = length {
+    if let Some(n) = length
+        && r.status != 204
+        && !(100..200).contains(&r.status)
+    {
         let _ = write!(out, "Content-Length: {n}\r\n");
     }
     out.push_str(if close {
@@ -840,6 +855,7 @@ struct Head {
 }
 
 fn read_head(conn: &mut Conn<'_>) -> Result<Head, ReadError> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut searched = 0;
     let end = loop {
         if let Some(end) = header_end(conn.available(), searched) {
@@ -848,6 +864,13 @@ fn read_head(conn: &mut Conn<'_>) -> Result<Head, ReadError> {
         searched = conn.available().len().saturating_sub(3);
         if conn.available().len() > MAX_HEADER_BYTES {
             return Err(ReadError::Status(431));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(if conn.available().is_empty() {
+                ReadError::Gone
+            } else {
+                ReadError::Status(408)
+            });
         }
         match conn.fill() {
             Ok(0) => return Err(ReadError::Gone),
@@ -872,6 +895,9 @@ fn read_head(conn: &mut Conn<'_>) -> Result<Head, ReadError> {
     conn.consume(end);
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or(ReadError::Status(400))?;
+    if request_line.contains(['\r', '\n']) {
+        return Err(ReadError::Status(400));
+    }
     let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -899,15 +925,19 @@ fn read_head(conn: &mut Conn<'_>) -> Result<Head, ReadError> {
         if count >= MAX_HEADERS {
             return Err(ReadError::Status(431));
         }
+        if line.contains(['\r', '\n']) {
+            return Err(ReadError::Status(400));
+        }
         let (name, value) = line.split_once(':').ok_or(ReadError::Status(400))?;
         if name.is_empty() || name.contains(|c: char| !c.is_ascii_graphic()) {
             return Err(ReadError::Status(400));
         }
         let name = name.to_ascii_lowercase();
-        if (name == "content-length" || name == "transfer-encoding") && headers.contains_key(&name)
+        if matches!(name.as_str(), "content-length" | "transfer-encoding" | "host")
+            && headers.contains_key(&name)
         {
-            // Two framings, or two lengths: the classic request-smuggling
-            // shapes. Refuse rather than pick one.
+            // Two framings, two lengths, or two Host headers: the classic
+            // request-smuggling shapes. Refuse rather than pick one.
             return Err(ReadError::Status(400));
         }
         headers.entry(name).or_insert_with(|| value.trim().to_owned());
@@ -994,11 +1024,13 @@ fn serve_connection<H: Handler>(handler: &H, stream: &TcpStream, peer: SocketAdd
             },
         };
         let response = handler.handle(&mut request);
+        let unframed =
+            matches!(response.body, ResponseBody::Stream { length: None, .. }) && !head_only;
+        close = close || response.close || unframed;
         // Keep the connection only if the body is finished, or can be
-        // finished cheaply. A body the client is still waiting to send
-        // (100-continue never sent) means the client decides; close.
+        // finished cheaply. If we are closing anyway, do not stall draining.
         let body = request.body();
-        if !body.is_done() {
+        if !close && !body.is_done() {
             if body.continue_pending || body.broken {
                 close = true;
             } else {
@@ -1012,9 +1044,6 @@ fn serve_connection<H: Handler>(handler: &H, stream: &TcpStream, peer: SocketAdd
         if body.broken {
             close = true;
         }
-        let unframed =
-            matches!(response.body, ResponseBody::Stream { length: None, .. }) && !head_only;
-        close = close || response.close || unframed;
         if write_response(stream, response, head_only, hsts, close).is_err() || close {
             return;
         }

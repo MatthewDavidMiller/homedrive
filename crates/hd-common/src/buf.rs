@@ -159,16 +159,13 @@ pub fn hex_decode(text: &str) -> Option<Vec<u8>> {
     pairs.iter().map(|&[hi, lo]| Some(digit(hi)? << 4 | digit(lo)?)).collect()
 }
 
-/// Overwrites a vector's whole allocation with zeroes, then empties it.
-///
-/// The zeroes are one memset over the capacity; handing the result to
-/// `std::hint::black_box` makes the optimiser treat it as read, so it cannot
-/// drop the stores as dead writes to memory about to be freed.
+/// Overwrites a vector's whole allocation with zeroes using `OPENSSL_cleanse`,
+/// then empties it.
 pub fn wipe_vec(v: &mut Vec<u8>) {
     let cap = v.capacity();
     v.clear();
     v.resize(cap, 0);
-    std::hint::black_box(v.as_slice());
+    hd_sys::crypto::safe::cleanse(v);
     v.clear();
 }
 

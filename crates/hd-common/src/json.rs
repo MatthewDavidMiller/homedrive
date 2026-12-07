@@ -8,9 +8,13 @@
 //! capped at 128 levels, and the memory a document may occupy at 64 times its
 //! length plus 64 KiB.
 
+use std::collections::HashSet;
 use std::fmt;
 
 const MAX_DEPTH: usize = 128;
+/// Cap on the default document budget so a large JSON payload cannot expand
+/// into gigabytes of DOM nodes.
+const MAX_DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 /// What one parsed value costs against the document's budget: the node size
 /// of the C implementation this replaced, so 3.0.0 refuses exactly the
 /// documents 2.x did.
@@ -183,7 +187,7 @@ impl std::error::Error for ParseError {}
 
 /// Parses a whole document with the default budget.
 pub fn parse(text: &[u8]) -> Result<Value, ParseError> {
-    let budget = text.len().saturating_mul(64).saturating_add(65536);
+    let budget = text.len().saturating_mul(64).saturating_add(65536).min(MAX_DEFAULT_BUDGET);
     parse_with_budget(text, budget)
 }
 
@@ -410,6 +414,7 @@ impl Parser<'_> {
         let close = if object { b'}' } else { b']' };
         let mut items = Vec::new();
         let mut members: Vec<(String, Value)> = Vec::new();
+        let mut seen: Option<HashSet<String>> = None;
         self.skip_ws();
         if self.peek() == Some(close) {
             self.pos += 1;
@@ -425,7 +430,17 @@ impl Parser<'_> {
                 }
                 self.pos += 1;
                 let key = self.string()?;
-                if members.iter().any(|(k, _)| *k == key) {
+                let duplicate = if let Some(set) = &mut seen {
+                    !set.insert(key.clone())
+                } else if members.len() >= 16 {
+                    let mut set: HashSet<String> = members.iter().map(|(k, _)| k.clone()).collect();
+                    let dup = !set.insert(key.clone());
+                    seen = Some(set);
+                    dup
+                } else {
+                    members.iter().any(|(k, _)| *k == key)
+                };
+                if duplicate {
                     return Err(ParseError("duplicate JSON key"));
                 }
                 self.skip_ws();

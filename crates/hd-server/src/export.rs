@@ -81,6 +81,8 @@ fn load_record(path: &Path) -> BTreeMap<String, Written> {
         for line in text.lines() {
             let mut parts = line.splitn(3, ' ');
             if let (Some(v), Some(h), Some(p)) = (parts.next(), parts.next(), parts.next())
+                && !p.is_empty()
+                && pathname::validate(p).is_ok()
                 && let Ok(v) = v.parse()
                 && let Some(h) = hd_common::buf::hex_decode(h)
                 && let Ok(h) = <[u8; 32]>::try_from(h)
@@ -166,46 +168,8 @@ pub fn reconcile(app: &App, export: &Export, dir: &Path) -> Result<ExportReport>
     let record_file = record_path(dir, &export.name);
     let mut have = load_record(&record_file);
     let mut report = ExportReport::default();
-    for (rel, (version, manifest, mtime_ms, sha256)) in &want {
-        let target = root.join(rel);
-        if have.get(rel).is_some_and(|(v, _)| v == version) && target.is_file() {
-            continue;
-        }
-        let result = (|| -> Result<bool> {
-            match content_hash(&target)? {
-                None => {}
-                Some(h) if h == *sha256 => return Ok(false),
-                Some(h) if have.get(rel).is_some_and(|(_, wrote)| *wrote == h) => {}
-                Some(_) => {
-                    return Err(Error::new(
-                        "a file the export did not write is in the way; it was left alone",
-                    ));
-                }
-            }
-            let parent = target.parent().ok_or_else(|| Error::new("no parent"))?;
-            fsio::mkdir_durable(parent, 0o755)?;
-            let mut staged = fsio::Staged::create_in(parent, STAGING_PREFIX)?;
-            let mut reader = app.store.open_content(manifest)?;
-            io::copy(&mut reader, &mut staged)?;
-            let modified = u64::try_from(*mtime_ms)
-                .ok()
-                .map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
-            staged.finish(modified, 0o644)?;
-            staged.commit_replace(&target)?;
-            Ok(true)
-        })();
-        match result {
-            Ok(wrote) => {
-                have.insert(rel.clone(), (*version, *sha256));
-                if wrote {
-                    report.written += 1;
-                } else {
-                    report.adopted += 1;
-                }
-            }
-            Err(e) => report.errors.push(format!("{rel}: {e}")),
-        }
-    }
+    // Removals run before writes so file<->directory replacements succeed in
+    // one pass instead of colliding and stalling until the next reconcile.
     let gone: Vec<String> = have.keys().filter(|k| !want.contains_key(*k)).cloned().collect();
     for rel in gone {
         let target = root.join(&rel);
@@ -228,10 +192,57 @@ pub fn reconcile(app: &App, export: &Export, dir: &Path) -> Result<ExportReport>
                 // Folders the removal emptied go too, up to the export root.
                 let mut dir = target.parent().map(Path::to_path_buf);
                 while let Some(d) = dir {
-                    if d == root || !fsio::remove_empty_dir(&d).unwrap_or(false) {
+                    if d == root
+                        || !d.starts_with(&root)
+                        || !fsio::remove_empty_dir(&d).unwrap_or(false)
+                    {
                         break;
                     }
                     dir = d.parent().map(Path::to_path_buf);
+                }
+            }
+            Err(e) => report.errors.push(format!("{rel}: {e}")),
+        }
+    }
+    for (rel, (version, manifest, mtime_ms, sha256)) in &want {
+        let target = root.join(rel);
+        if have.get(rel).is_some_and(|(v, _)| v == version) && target.is_file() {
+            continue;
+        }
+        let result = (|| -> Result<bool> {
+            let existed = match content_hash(&target)? {
+                None => false,
+                Some(h) if h == *sha256 => return Ok(false),
+                Some(h) if have.get(rel).is_some_and(|(_, wrote)| *wrote == h) => true,
+                Some(_) => {
+                    return Err(Error::new(
+                        "a file the export did not write is in the way; it was left alone",
+                    ));
+                }
+            };
+            let parent = target.parent().ok_or_else(|| Error::new("no parent"))?;
+            fsio::mkdir_durable(parent, 0o755)?;
+            let mut staged = fsio::Staged::create_in(parent, STAGING_PREFIX)?;
+            let mut reader = app.store.open_content(manifest)?;
+            io::copy(&mut reader, &mut staged)?;
+            let modified = u64::try_from(*mtime_ms)
+                .ok()
+                .map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
+            staged.finish(modified, 0o644)?;
+            if existed {
+                staged.commit_replace(&target)?;
+            } else {
+                staged.commit_new(&target)?;
+            }
+            Ok(true)
+        })();
+        match result {
+            Ok(wrote) => {
+                have.insert(rel.clone(), (*version, *sha256));
+                if wrote {
+                    report.written += 1;
+                } else {
+                    report.adopted += 1;
                 }
             }
             Err(e) => report.errors.push(format!("{rel}: {e}")),

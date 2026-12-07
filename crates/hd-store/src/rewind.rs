@@ -50,6 +50,9 @@ struct Revert {
     path: String,
     current: u64,
     then: Version,
+    /// When this file came from a trashed item restored during this rewind,
+    /// that item's trash ID so only its own restore rename rebases `path`.
+    from_trash: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,7 +66,7 @@ struct Plan {
 }
 
 /// What file `node` at `path` needs to look as it did at `at_ms`.
-fn judge(path: &str, node: &Node, at_ms: i64, plan: &mut Plan) {
+fn judge(path: &str, node: &Node, at_ms: i64, from_trash: Option<u64>, plan: &mut Plan) {
     let Node::File { versions, .. } = node else { return };
     let Some(current) = versions.last() else { return };
     if current.created_ms <= at_ms {
@@ -76,6 +79,7 @@ fn judge(path: &str, node: &Node, at_ms: i64, plan: &mut Plan) {
             path: path.to_owned(),
             current: current.id,
             then: then.clone(),
+            from_trash,
         }),
     }
 }
@@ -116,14 +120,14 @@ fn plan(state: &State, user: &str, path: &str, at_ms: i64) -> Plan {
                 let p =
                     if rel.is_empty() { original.clone() } else { pathname::join(original, rel) };
                 if pathname::is_within(&p, path) {
-                    judge(&p, node, at_ms, &mut plan);
+                    judge(&p, node, at_ms, Some(*id), &mut plan);
                 }
             }
         }
     }
     plan.undelete = undelete.into_iter().map(|(_, id, p)| (id, p)).collect();
     for (p, entry) in ns.subtree(path) {
-        judge(p, &entry.node, at_ms, &mut plan);
+        judge(p, &entry.node, at_ms, None, &mut plan);
     }
     plan
 }
@@ -144,8 +148,9 @@ impl Store {
             report.reverted = plan.reverts.into_iter().map(|r| r.path).collect();
             return Ok(report);
         }
-        // Where each put-back item ended up, to find the files inside it.
-        let mut moved: Vec<(String, String)> = Vec::new();
+        // Where each put-back trash item ended up, keyed by its trash ID so a
+        // renamed restore never rebases unrelated live files or other items.
+        let mut moved: BTreeMap<u64, (String, String)> = BTreeMap::new();
         let stamp = {
             let t = timefmt::rfc3339_millis(now / 1000, 0);
             format!("restored {} {}{}", &t[..10], &t[11..13], &t[14..16])
@@ -174,7 +179,7 @@ impl Store {
             match decided {
                 (Some(_), Some(to)) => {
                     if to != original {
-                        moved.push((original.clone(), to.clone()));
+                        moved.insert(id, (original.clone(), to.clone()));
                     }
                     report.undeleted.push((original, to));
                 }
@@ -182,9 +187,10 @@ impl Store {
             }
         }
         for r in plan.reverts {
-            let path_now = moved
-                .iter()
-                .find_map(|(from, to)| pathname::rebase(&r.path, from, to))
+            let path_now = r
+                .from_trash
+                .and_then(|id| moved.get(&id))
+                .and_then(|(from, to)| pathname::rebase(&r.path, from, to))
                 .unwrap_or_else(|| r.path.clone());
             let content = Content {
                 manifest: r.then.manifest,

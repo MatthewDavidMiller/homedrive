@@ -96,8 +96,10 @@ pub fn request(
 ) -> Reply {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(70))).unwrap();
+    let has_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     let mut head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\nContent-Length: {}\r\n",
+        "{method} {target} HTTP/1.1\r\n{}Connection: close\r\nContent-Length: {}\r\n",
+        if has_host { "" } else { "Host: test\r\n" },
         body.len()
     );
     for (k, v) in headers {

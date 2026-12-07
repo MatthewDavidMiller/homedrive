@@ -96,29 +96,27 @@ fn outcome<T: std::fmt::Debug>(r: &hd_common::Result<T>) -> String {
 /// the operator knows what to restore.
 pub fn check_references(app: &App) {
     let r = app.store.fsck(false);
-    let current = r.as_ref().map(|rep| rep.damaged_current.clone()).unwrap_or_default();
-    let (text, damaged) = match &r {
-        Ok(rep) if rep.is_clean() => (format!("{} versions, all readable", rep.versions), 0),
+    let text = match &r {
+        Ok(rep) if rep.is_clean() => format!("{} versions, all readable", rep.versions),
         Ok(rep) => {
             for p in &rep.problems {
                 eprintln!("hd-server: check: {p}");
             }
-            (
-                format!(
-                    "{} of {} versions cannot be read; run hd-server fsck --deep",
-                    rep.problems.len(),
-                    rep.versions
-                ),
+            format!(
+                "{} of {} versions cannot be read; run hd-server fsck --deep",
                 rep.problems.len(),
+                rep.versions
             )
         }
-        Err(e) => (format!("FAILED: {e}"), 0),
+        Err(e) => format!("FAILED: {e}"),
     };
     eprintln!("hd-server: check: {text}");
     app.maintenance.record(|s| {
         s.check = Some((timefmt::unix_ms(), text));
-        s.damaged_versions = damaged;
-        s.damaged_current = current;
+        if let Ok(rep) = &r {
+            s.damaged_versions = rep.problems.len();
+            s.damaged_current.clone_from(&rep.damaged_current);
+        }
     });
 }
 
@@ -210,7 +208,10 @@ fn run(app: &App) {
                 eprintln!("hd-server: checkpoint failed: {e}");
             }
             m.record(|s| s.checkpoint = Some((timefmt::unix_ms(), outcome(&r))));
-            last_checkpoint = (now, seq);
+            last_checkpoint.0 = now;
+            if r.is_ok() {
+                last_checkpoint.1 = seq;
+            }
         }
         if let (Some(at), Some(every)) = (next_maintenance, app.config.maintenance_every)
             && now >= at
@@ -227,6 +228,7 @@ fn run(app: &App) {
                 });
                 retention_since = Instant::now();
                 let behind = r.as_ref().map_or(0, |(at, _)| now_ms.saturating_sub(*at));
+                let gc_at = r.as_ref().map_or(now_ms, |(at, _)| *at);
                 let text = match &r {
                     Ok((_, rep)) if behind > DAY_MS => format!(
                         "{rep:?}, as of {}: the system clock is {} day(s) ahead of the time that \
@@ -242,19 +244,23 @@ fn run(app: &App) {
                     s.retention = Some((now_ms, text));
                     s.retention_behind_ms = behind;
                 });
+                let gc_r = app.store.collect_garbage(gc_at, &hd_store::gc::GcOptions::default());
+                eprintln!("hd-server: gc: {}", outcome(&gc_r));
+                m.record(|s| s.gc = Some((timefmt::unix_ms(), outcome(&gc_r))));
             } else {
                 let text = "skipped: the system clock jumped since the server started; restart \
                             it once the time is right"
                     .to_owned();
                 eprintln!("hd-server: retention: {text}");
-                m.record(|s| s.retention = Some((timefmt::unix_ms(), text)));
+                eprintln!("hd-server: gc: {text}");
+                m.record(|s| {
+                    let ts = timefmt::unix_ms();
+                    s.retention = Some((ts, text.clone()));
+                    s.gc = Some((ts, text));
+                });
             }
-            let r =
-                app.store.collect_garbage(timefmt::unix_ms(), &hd_store::gc::GcOptions::default());
-            eprintln!("hd-server: gc: {}", outcome(&r));
-            m.record(|s| s.gc = Some((timefmt::unix_ms(), outcome(&r))));
             check_references(app);
-            next_maintenance = Some(now + every);
+            next_maintenance = Some(Instant::now() + every);
         }
         if let (Some(at), Some(every)) = (next_scrub, app.config.scrub_every)
             && now >= at
